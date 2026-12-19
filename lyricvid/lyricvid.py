@@ -433,6 +433,12 @@ class Rowxzy(Style):
         self.big_size = fit_size(self.big_font, self.big_track, "joeldo,", 1536)
         self.fill_width = 1530
         self.big_size_max = fit_size(self.big_font, self.big_track, "at", 960)
+        lo, hi = 20, 3000                      # Coolvetica size cap: x-height 515 px
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            xh = -font(self.big_font, mid).getbbox("x", anchor="ls")[1]
+            lo, hi = (mid, hi) if xh <= 515 else (lo, mid)
+        self.cool_cap = lo
         self.big_xscale = 1.0
         self.big_base = self.big_size * 0.30
         rng = np.random.default_rng(7)
@@ -444,6 +450,41 @@ class Rowxzy(Style):
         g = rng.normal(0, 0.7, (H, W)).astype(np.float32)
         self.whites = [Image.fromarray(np.clip(base + g[..., None], 0, 255).astype(np.uint8))]
         self.black = Image.new("RGB", (W, H), (0, 0, 0))
+
+    def big_mask(self, text, ref=None):
+        if "coolvetica" not in self.big_font.lower():
+            return Style.big_mask(self, text, ref)
+        # Measured on the reference: the word's ink fills exactly 1535 px of width (up to a size cap set by
+        # x-height 515 px); glyphs are stretched 2 % horizontally and 4 % vertically; the x-height centre
+        # sits at y = 540.
+        ref = ref or text
+        XS, YS = 1.02, 1.04
+
+        def raster(txt, sz):
+            f = font(self.big_font, sz)
+            b = f.getbbox(txt, anchor="ls")
+            pad = sz // 2
+            lw, lh = b[2] - b[0] + 2 * pad, b[3] - b[1] + 2 * pad
+            layer = Image.new("L", (lw, lh), 0)
+            base_y = pad - b[1]
+            ImageDraw.Draw(layer).text((pad - b[0], base_y), txt, font=f, fill=255, anchor="ls")
+            layer = layer.resize((int(round(lw * XS)), int(round(lh * YS))), Image.LANCZOS)
+            return layer, base_y * YS, -f.getbbox("x", anchor="ls")[1] * YS
+
+        def ink(layer):
+            xs = np.where(np.asarray(layer).max(0) > 128)[0]
+            return (xs.min(), xs.max()) if len(xs) else (0, 1)
+
+        size = 600
+        for _ in range(3):                      # fit the drawn ink (not font metrics) to 1535 px
+            x0, x1 = ink(raster(ref, size)[0])
+            size = max(20, int(size * 1535 / max(1, x1 - x0)))
+        size = min(size, self.cool_cap)
+        layer, base_y, xh = raster(text, size)
+        x0, x1 = ink(layer)
+        img = Image.new("L", (W, H), 0)
+        img.paste(layer, (int(round(W / 2 - (x0 + x1) / 2)), int(round(540 + xh / 2 - base_y))))
+        return img
 
     def colors(self, bgi, frame):
         if bgi % 2 == 0:
