@@ -76,12 +76,14 @@ def vocal_flux(path):
 
 
 # --------------------------------------------------------------------------- 1. transcribe
-def transcribe(audio, out, model="large-v3", language=None, lyrics=None):
+def transcribe(audio, out, model="large-v3", language=None, lyrics=None, prompt_file=None):
     from faster_whisper import WhisperModel
     m = WhisperModel(model, device="cpu", compute_type="int8")
     prompt = None
-    if lyrics:
-        prompt = " ".join(open(lyrics, encoding="utf-8").read().split())[:800]
+    if lyrics or prompt_file:
+        # a text hint (official lyrics or OCR of the source video) steers vocabulary; with --prompt the
+        # recognised text itself is kept, with --lyrics it is replaced by the lyrics file
+        prompt = " ".join(open(lyrics or prompt_file, encoding="utf-8").read().split())[:800]
     pcm, _ = load_audio(audio)   # decode with ffmpeg (avoids PyAV version issues)
     segs, info = m.transcribe(pcm, language=language, word_timestamps=True, vad_filter=False,
                               beam_size=5, condition_on_previous_text=False, initial_prompt=prompt)
@@ -897,6 +899,7 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     a = sub.add_parser("transcribe"); a.add_argument("audio"); a.add_argument("-o", "--out")
     a.add_argument("--model", default="large-v3"); a.add_argument("--language"); a.add_argument("--lyrics")
+    a.add_argument("--prompt", help="text file used only as a vocabulary hint (e.g. OCR of the source video)")
     b = sub.add_parser("plan"); b.add_argument("words"); b.add_argument("audio"); b.add_argument("-o", "--out")
     b.add_argument("--snap", action="store_true", help="snap onsets to vocal-band onsets")
     b.add_argument("--offset", type=float, default=0.22, help="seconds added to Whisper word starts")
@@ -912,7 +915,7 @@ def main():
 
     if args.cmd == "transcribe":
         transcribe(args.audio, args.out or os.path.splitext(args.audio)[0] + ".words.json",
-                   args.model, args.language, args.lyrics)
+                   args.model, args.language, args.lyrics, args.prompt)
     elif args.cmd == "plan":
         plan(args.words, args.audio, args.out or args.words.replace(".words.json", "") + ".plan.json",
              snap=args.snap, offset=args.offset)
