@@ -866,6 +866,7 @@ def render(plan_json, audio, style, out, handle=None, start=None, end=None, crf=
         nxt = steps[k + 1] if k + 1 < len(steps) else None
         d_next = (nxt["t"] - t) * FPS if nxt else 1e9     # frames until next screen
         col = None
+        show_sig = True
         f_cur = (t - steps[k]["t"]) * FPS if k >= 0 else 0
         if k >= 0 and steps[k]["zin"] and f_cur < 2 and d_next >= 2:
             # new line / big word lands through a zoom: 2 frames from huge, starting on the syllable
@@ -897,6 +898,7 @@ def render(plan_json, audio, style, out, handle=None, start=None, end=None, crf=
             if (is_syl and t - last_end > 0.15 and t1 - t < 0.47) or (t - s["t"] > 2.5 and d_next > 9 and
                                                      t - max(w["e"] for w in words if w["s"] <= s["t"] + 1e-6) > 2.5):
                 m = None                                    # blank after the last line / long instrumental
+                show_sig = False                            # no signature on an empty screen
             elif is_ily and f_in < 1 and not s.get("cont") and not s["zin"]:
                 # entry: 1 frame, slightly larger, motion-blurred and faded
                 m = zoom(m, 1.015, W / 2, H / 2).resize((W // 4, H), Image.BILINEAR) \
@@ -913,7 +915,7 @@ def render(plan_json, audio, style, out, handle=None, start=None, end=None, crf=
                 frame.paste(Image.new("RGB", (W, H), (150, 130, 100)), (0, 0), st.star_on_navy)
             else:
                 frame.paste(Image.new("RGB", (W, H), (4, 7, 43)), (0, 0), st.star_on_gold)
-        if st.handle:
+        if st.handle and show_sig:
             st.draw_handle(frame, cur, col)
         # fades: syilvne opens from black (13 frames); ilyveex closes to black (13 frames)
         if is_syl and fi < 13 and t0 == 0:
