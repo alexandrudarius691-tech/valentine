@@ -204,7 +204,11 @@ def apply_lyrics(words, text):
                 out.append({"w": lw[j1 + k][0], "s": round(s + (e - s) * k / n, 3),
                             "e": round(s + (e - s) * (k + 1) / n, 3), "line": lw[j1 + k][1]})
         elif op == "delete":
-            pass  # recognised filler not in lyrics
+            # recognised words with no counterpart in the lyrics window: drop short fillers, but keep
+            # longer runs and anything at the clip's edges (lyrics outside the window, ad-libs, intros)
+            if i1 == 0 or i2 == len(words) or i2 - i1 >= 4:
+                for k in range(i1, i2):
+                    out.append(dict(words[k], line=100000 + words[k]["line"]))
         elif op == "insert":
             s = out[-1]["e"] if out else (words[i1]["s"] if i1 < len(words) else 0)
             e = words[i1]["s"] if i1 < len(words) else s + 0.3 * (j2 - j1)
