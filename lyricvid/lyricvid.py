@@ -403,10 +403,12 @@ def plan(words_json, audio, out, snap=False, offset=0.22, align=True, align_offs
             if len(re.sub(r"[^\w*]", "", w["w"])) <= 1:
                 sc *= 0.5                                       # single letters rarely carry a beat
             scores.append([sc, i, float(bt[k]), d])
-        for dt in rh["drops"]:                                  # every drop gets the nearest word, on the drop
+        for dt in rh["drops"]:                                  # the word sung on a drop is big
             j = int(np.argmin([abs(w["s"] - dt) for w in words]))
-            if abs(words[j]["s"] - dt) <= 0.6:
-                scores[j][0] = 3.0; scores[j][2] = dt; scores[j][3] = 0.0
+            dd = abs(words[j]["s"] - dt)
+            if dd <= 0.25:                                      # never move a word away from its vocal:
+                scores[j][0] = 3.0                              # snap onto the drop only within 2-3 frames
+                scores[j][2], scores[j][3] = (dt, 0.0) if dd <= 0.08 else (words[j]["s"], 0.0)
         cap = max(1, int(round(0.30 * len(words))))
         chosen = {i for sc, i, _, _ in sorted(scores, reverse=True)[:cap] if sc >= 0.2}
         for sc, i, t_beat, d in scores:
