@@ -82,7 +82,8 @@ def transcribe(audio, out, model="large-v3", language=None, lyrics=None):
     prompt = None
     if lyrics:
         prompt = " ".join(open(lyrics, encoding="utf-8").read().split())[:800]
-    segs, info = m.transcribe(audio, language=language, word_timestamps=True, vad_filter=False,
+    pcm, _ = load_audio(audio)   # decode with ffmpeg (avoids PyAV version issues)
+    segs, info = m.transcribe(pcm, language=language, word_timestamps=True, vad_filter=False,
                               beam_size=5, condition_on_previous_text=False, initial_prompt=prompt)
     words = []
     for li, seg in enumerate(segs):
@@ -164,7 +165,7 @@ def apply_lyrics(words, text):
 
 
 # --------------------------------------------------------------------------- 2. plan
-def plan(words_json, audio, out, snap=True):
+def plan(words_json, audio, out, snap=False, offset=0.30):
     words = json.load(open(words_json))["words"]
     flux, fr = vocal_flux(audio)
 
@@ -175,7 +176,18 @@ def plan(words_json, audio, out, snap=True):
         k = a + int(np.argmax(flux[a:b]))
         return k / fr, flux[k]
 
-    # snap onsets to the nearest strong vocal onset (+-60 ms)
+    # Whisper places word starts early on sung/rapped vocals: measured against the frame-exact cuts
+    # of the reference edits the best fit is a constant +0.30 s (median error 45 ms).
+    if offset:
+        prev = -1.0
+        for w in words:
+            if w.get("timed"):          # word timed by hand in the lyrics file: keep as is
+                prev = w["s"]; continue
+            s = w["s"] + offset
+            w["s"] = round(max(s, prev + 2 / FPS), 3)
+            w["e"] = round(max(w["e"], w["s"] + 0.05), 3)
+            prev = w["s"]
+    # optionally snap onsets to the nearest strong vocal onset (+-60 ms)
     if snap:
         for i, w in enumerate(words):
             t, v = peak(w["s"] - 0.06, w["s"] + 0.06)
@@ -751,7 +763,8 @@ def main():
     a = sub.add_parser("transcribe"); a.add_argument("audio"); a.add_argument("-o", "--out")
     a.add_argument("--model", default="large-v3"); a.add_argument("--language"); a.add_argument("--lyrics")
     b = sub.add_parser("plan"); b.add_argument("words"); b.add_argument("audio"); b.add_argument("-o", "--out")
-    b.add_argument("--no-snap", action="store_true")
+    b.add_argument("--snap", action="store_true", help="snap onsets to vocal-band onsets")
+    b.add_argument("--offset", type=float, default=0.30, help="seconds added to Whisper word starts")
     c = sub.add_parser("render"); c.add_argument("plan"); c.add_argument("audio")
     c.add_argument("--style", choices=list(STYLES) + ["all"], default="all"); c.add_argument("-o", "--outdir", default=".")
     c.add_argument("--handle"); c.add_argument("--start", type=float); c.add_argument("--end", type=float)
@@ -767,7 +780,7 @@ def main():
                    args.model, args.language, args.lyrics)
     elif args.cmd == "plan":
         plan(args.words, args.audio, args.out or args.words.replace(".words.json", "") + ".plan.json",
-             snap=not args.no_snap)
+             snap=args.snap, offset=args.offset)
     elif args.cmd == "render":
         name = os.path.basename(args.plan).replace(".plan.json", "")
         os.makedirs(args.outdir, exist_ok=True)

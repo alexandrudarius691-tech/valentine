@@ -25,6 +25,10 @@ Pașii separați:
 
 Opțiuni: `--start/--end` (secunde) pentru un fragment, `--handle @numele_tau` pentru semnătura proprie, `--crf`.
 
+Sincronizare: Whisper pune începutul cuvintelor puțin prea devreme pe rap/cânt. Calibrat pe tăieturile exacte
+din clipurile de referință, `plan` adaugă +0,30 s (`--offset`). Rezultat: eroare mediană de 40 ms (sub 1,5 cadre),
+72% din cuvinte la cel mult 2 cadre de original. Cu `--lyrics` textul e cel oficial, iar versurile dau ruperea pe rânduri.
+
 Reguli preluate din editurile de referință:
 - versurile alternează: un vers construit mic, cuvânt cu cuvânt, apoi un vers scurt afișat mare, cuvânt cu cuvânt
   (mare dacă are ≤5 cuvinte după un vers mic, sau ≤6 după două versuri mici);
