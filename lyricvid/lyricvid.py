@@ -131,11 +131,61 @@ def resegment(words):
     return res
 
 
+def lyric_lines(text):
+    """Plain lyric lines from a lyrics file: LRC timestamps and [Section] headers removed."""
+    out = []
+    for l in text.splitlines():
+        l = re.sub(r"\[\d+:\d+(?:[.:]\d+)?\]", "", l).strip()
+        if l and not re.fullmatch(r"\[.*\]|\(.*\)", l):
+            out.append(l)
+    return out
+
+
+def lyrics_window(words, text):
+    """The official lyrics usually cover the whole song while the clip is a fragment: keep only the lyric
+    lines that the recognised words actually match (plus whole-line padding). Returns (text, match_ratio)."""
+    import difflib
+    lines = lyric_lines(text)
+    lw = [(bare(t), li) for li, l in enumerate(lines) for t in l.split()]
+    a = [bare(w["w"]) for w in words]
+    best = (0, 0, 0)
+    # slide over lyric lines: windows about as long as the clip, choose the best-matching one
+    n_lines = len(lines)
+    for start in range(n_lines):
+        for end in range(start + 1, min(n_lines, start + 40) + 1):
+            b = [t for t, li in lw if start <= li < end]
+            if len(b) > 2.2 * len(a) + 6:
+                break
+            r = difflib.SequenceMatcher(None, a, b, autojunk=False)
+            m = sum(x.size for x in r.get_matching_blocks())
+            score = m - (0.6 if len(b) > len(a) else 0.15) * abs(len(b) - len(a))
+            if score > best[0]:
+                best = (score, start, end, m)
+    if best[0] <= 0:
+        return "", 0.0
+    _, s, e, m = best
+    # trim edge lines that no recognised word matches (intro/outro lines outside the clip)
+    def line_hits(s, e):
+        b = [(t, li) for t, li in lw if s <= li < e]
+        r = difflib.SequenceMatcher(None, a, [t for t, _ in b], autojunk=False)
+        hit = set()
+        for blk in r.get_matching_blocks():
+            for k in range(blk.size):
+                hit.add(b[blk.b + k][1])
+        return hit
+    hit = line_hits(s, e)
+    while s < e and s not in hit:
+        s += 1
+    while e > s and (e - 1) not in hit:
+        e -= 1
+    return "\n".join(lines[s:e]), m / max(1, len(a))
+
+
 def apply_lyrics(words, text):
     """Replace recognised words by the official lyrics, keeping timings; lyric lines define `line`."""
     import difflib
     lw = []
-    for li, line in enumerate([l for l in text.splitlines() if l.strip() and not l.strip().startswith("[")]):
+    for li, line in enumerate(lyric_lines(text)):
         for tok in line.split():
             lw.append((tok, li))
     a = [bare(w["w"]) for w in words]
@@ -900,6 +950,9 @@ def main():
     a = sub.add_parser("transcribe"); a.add_argument("audio"); a.add_argument("-o", "--out")
     a.add_argument("--model", default="large-v3"); a.add_argument("--language"); a.add_argument("--lyrics")
     a.add_argument("--prompt", help="text file used only as a vocabulary hint (e.g. OCR of the source video)")
+    fx = sub.add_parser("fixlyrics", help="correct a words.json with official lyrics (whole song is fine)")
+    fx.add_argument("words"); fx.add_argument("lyrics"); fx.add_argument("-o", "--out")
+    fx.add_argument("--min-match", type=float, default=0.45)
     b = sub.add_parser("plan"); b.add_argument("words"); b.add_argument("audio"); b.add_argument("-o", "--out")
     b.add_argument("--snap", action="store_true", help="snap onsets to vocal-band onsets")
     b.add_argument("--offset", type=float, default=0.22, help="seconds added to Whisper word starts")
@@ -916,6 +969,17 @@ def main():
     if args.cmd == "transcribe":
         transcribe(args.audio, args.out or os.path.splitext(args.audio)[0] + ".words.json",
                    args.model, args.language, args.lyrics, args.prompt)
+    elif args.cmd == "fixlyrics":
+        d = json.load(open(args.words))
+        win, ratio = lyrics_window(d["words"], open(args.lyrics, encoding="utf-8").read())
+        if ratio < args.min_match:
+            print(f"lyrics match only {ratio:.0%} of the recognised words - not applied (wrong song or version?)")
+            raise SystemExit(2)
+        d["words"] = apply_lyrics(d["words"], win)
+        d["lyrics_source"] = os.path.basename(args.lyrics); d["lyrics_match"] = round(ratio, 3)
+        json.dump(d, open(args.out or args.words, "w"), indent=1, ensure_ascii=False)
+        print(f"applied: {ratio:.0%} of recognised words matched, {len(win.splitlines())} lyric lines, "
+              f"{len(d['words'])} words")
     elif args.cmd == "plan":
         plan(args.words, args.audio, args.out or args.words.replace(".words.json", "") + ".plan.json",
              snap=args.snap, offset=args.offset)
