@@ -383,7 +383,8 @@ class Style:
         size = self.small_size
         if getattr(self, "fill_small", None):
             size = min(self.small_size_max, fit_size(self.small_font, self.small_track, full or text, self.fill_small))
-            size = max(size, self.small_size)
+            # never let a line (plus the +9 % push-in) run off the frame, even for long unbreakable words
+            size = min(size, fit_size(self.small_font, self.small_track, full or text, int(1700 / 1.09)))
         f = font(self.small_font, size)
         lay = self.layout(full or text) or self.wrap(text, f)
         n = len(text.split(" "))
