@@ -298,11 +298,16 @@ def font(name, size):
     return _font_cache[k]
 
 
+GLUE = "\u2009"   # joins stuttered syllables ("abou-" + "bou-"): separate words in time, no visible space
+
+
 def text_width(txt, fnt, track):
+    txt = txt.replace(GLUE, "")
     return fnt.getlength(txt) + track * fnt.size * max(0, len(txt) - 1)
 
 
 def draw_line(draw, x, y, txt, fnt, track, fill=255):
+    txt = txt.replace(GLUE, "")
     if not track:
         draw.text((x, y), txt, font=fnt, fill=fill, anchor="ls")
         return
@@ -387,14 +392,14 @@ class Style:
             size = min(size, fit_size(self.small_font, self.small_track, full or text, int(1700 / 1.09)))
         f = font(self.small_font, size)
         lay = self.layout(full or text) or self.wrap(text, f)
-        n = len(text.split(" "))
+        n = len(text.split())
         lines, used = [], 0
         for ln in lay:
-            toks = ln.split(" ")
+            toks = re.findall("[^ " + GLUE + "]+[ " + GLUE + "]?", ln)   # keep each word's separator
             take = toks[:max(0, n - used)]
             used += len(take)
             if take:
-                lines.append(" ".join(take))
+                lines.append("".join(take).strip(" " + GLUE))
         img = Image.new("L", (W, H), 0)
         d = ImageDraw.Draw(img)
         pitch = self.small_pitch * size / self.small_size
@@ -417,8 +422,11 @@ class Style:
     def layout(self, text):
         """One line if it fits; otherwise two lines split near the middle word (after punctuation
         when possible) - the way the reference edits break their lines. None if it can't fit."""
-        f = font(self.small_font, self.small_size)
+        f = font(self.small_font, int(self.small_size * getattr(self, "min_scale", 1.0)))
         ok = lambda s: text_width(s, f, self.small_track) <= self.max_width
+        if "\n" in text:                                  # forced break from the plan
+            parts = [p.strip() for p in text.split("\n")]
+            return parts if len(parts) <= max(2, self.max_lines) and all(ok(p) for p in parts) else None
         toks = text.split(" ")
         if ok(text):
             return [text]
@@ -638,6 +646,7 @@ class Syilvne(Style):
     def setup(self):
         self.small_size = fit_size(self.small_font, self.small_track, "and it's runnin'", 1077)
         self.fill_small = 1520
+        self.min_scale = 0.85          # phrases are auto-sized anyway; allow slightly smaller to keep one row
         self.small_size_max = fit_size(self.small_font, self.small_track, "i'm in need", 1140)
         self.small_pitch = self.small_size * 1.1
         self.small_base = self.small_size * 0.22
@@ -682,7 +691,7 @@ def build_steps(words, st):
         seg = [k for k in range(i, j) if not words[k]["big"]]
         runs, cur = [], []
         for k in seg:
-            if cur and k != cur[-1] + 1:
+            if cur and (k != cur[-1] + 1 or words[k].get("br")):   # forced break starts a new piece
                 runs.append(cur); cur = []
             cur.append(k)
         if cur:
@@ -698,12 +707,16 @@ def build_steps(words, st):
                         bounds.append(q); c += 1
                     acc += len(t) + 1
                 parts = [toks[a:b] for a, b in zip(bounds, bounds[1:] + [len(toks)])]
-                if all(st.fits(" ".join(p)) for p in parts) or n >= len(toks):
+                joined = lambda p: "".join(t + ("" if k == len(p) - 1 else (GLUE if t.endswith("-") else " "))
+                                           for k, t in enumerate(p))
+                if all(st.fits(joined(p)) for p in parts) or n >= len(toks):
                     break
                 n += 1
             for b in bounds:
                 chunk_start.add(run[b])
         i = j
+    if st.max_lines >= 2:                    # multi-row styles put a forced break on the next row, same screen
+        chunk_start -= {k for k, x in enumerate(words) if x.get("br")}
     for i, w in enumerate(words):
         t = w["s"]
         flips = [] if isinstance(st, Syilvne) else w.get("flips", [])
@@ -721,8 +734,13 @@ def build_steps(words, st):
         word = st.case_small(w["w"])
         gap = t - (words[i - 1]["e"] if i else 0)
         newline = i > 0 and w["line"] != words[i - 1]["line"]
-        cand = (phrase + " " + word).strip()
-        if prev_big or not phrase or gap > 0.9 or newline or i in chunk_start or not st.fits(cand):
+        forced = w.get("br") and phrase
+        sep = "\n" if forced else (GLUE if phrase.endswith("-") else " ")
+        cand = (phrase + sep + word).strip()
+        if forced and st.max_lines < 2:
+            cand = None                                        # one-row style: new screen
+        if prev_big or not phrase or gap > 0.9 or newline or i in chunk_start or cand is None \
+                or not st.fits(cand):
             phrase, fresh = word, True
         else:
             phrase, fresh = cand, False
