@@ -1,0 +1,789 @@
+#!/usr/bin/env python3
+"""lyricvid - kinetic-typography lyric videos in three house styles.
+
+Styles (recreated from the reference edits):
+  rowxzy   minimal black / off-white, condensed grotesk + huge bold lowercase
+  ilyveex  navy / gold gradients, rounded sans + rough condensed caps, star, blur, zoom-through
+  syilvne  burgundy / greige editorial, display serif + ultra-condensed caps, zoom-through
+
+Workflow:
+  1. transcribe  audio -> <name>.words.json   (faster-whisper, word timestamps)
+  2. plan        words -> <name>.plan.json    (phrases, emphasised words, syllable splits)
+     (edit plan.json by hand if you want other emphasis words - all 3 styles follow it)
+  3. render      plan + audio -> <name>_<style>.mp4   (1920x1080, 30 fps)
+  `all` runs every step for the three styles.
+"""
+import argparse, json, math, os, re, subprocess, sys
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont, ImageFilter
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+FONTS = os.path.join(HERE, "fonts")
+W, H, FPS = 1920, 1080, 30
+
+# --------------------------------------------------------------------------- text utils
+CENSOR = [
+    (r"\bbitch", "b*tch"), (r"\bnigga", "n*gga"), (r"\bnigger", "n*gger"), (r"\bhoe", "h*e"),
+    (r"\bwhore", "wh*re"), (r"\bfuck", "f*ck"), (r"\bshit", "sh*t"), (r"\bpussy", "p*ssy"),
+    (r"\bdick", "d*ck"), (r"\bcunt", "c*nt"), (r"\bslut", "sl*t"), (r"\bmotherfuck", "motherf*ck"),
+]
+STRONG = {"b*tch", "h*e", "wh*re", "shame", "fool", "brain", "gold", "love", "money", "heart", "never",
+          "baby", "girl", "not", "no", "go", "dead", "cold", "real", "fake", "lie", "lies", "f*ck", "sh*t"}
+STOP = {"the", "a", "an", "and", "to", "of", "in", "on", "it", "it's", "is", "i", "i'm", "you", "your",
+        "my", "me", "we", "he", "she", "they", "that", "this", "but", "so", "for", "with", "at", "be",
+        "do", "just", "like", "'cause", "cause", "when", "what", "oh", "uh", "yeah", "ayy"}
+
+
+def censor(word):
+    out = word
+    for pat, rep in CENSOR:
+        out = re.sub(pat, lambda m: rep if m.group(0).islower() else rep.upper()
+                     if m.group(0).isupper() else rep, out, flags=re.I)
+    return out
+
+
+def bare(word):
+    return re.sub(r"[^\w*']", "", word.lower())
+
+
+# --------------------------------------------------------------------------- audio
+def load_audio(path, sr=16000):
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-ac", "1", "-ar", str(sr), "-f", "f32le", "-"],
+                         check=True, capture_output=True).stdout
+    return np.frombuffer(raw, np.float32), sr
+
+
+def audio_duration(path):
+    out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+                         capture_output=True, text=True, check=True).stdout
+    return float(out.strip())
+
+
+def vocal_flux(path):
+    """Onset strength in the vocal band (300-3400 Hz), 100 frames / s."""
+    y, sr = load_audio(path)
+    hop, n = sr // 100, 1024
+    if len(y) < n:
+        return np.zeros(1), 100
+    frames = np.lib.stride_tricks.sliding_window_view(y, n)[::hop] * np.hanning(n)
+    spec = np.abs(np.fft.rfft(frames, axis=1))
+    f = np.fft.rfftfreq(n, 1 / sr)
+    band = spec[:, (f > 300) & (f < 3400)]
+    logs = np.log1p(band * 10)
+    flux = np.maximum(np.diff(logs, axis=0, prepend=logs[:1]), 0).sum(1)
+    flux = np.convolve(flux, np.ones(3) / 3, "same")
+    return flux / (np.percentile(flux, 95) + 1e-9), 100
+
+
+# --------------------------------------------------------------------------- 1. transcribe
+def transcribe(audio, out, model="large-v3", language=None, lyrics=None):
+    from faster_whisper import WhisperModel
+    m = WhisperModel(model, device="cpu", compute_type="int8")
+    prompt = None
+    if lyrics:
+        prompt = " ".join(open(lyrics, encoding="utf-8").read().split())[:800]
+    segs, info = m.transcribe(audio, language=language, word_timestamps=True, vad_filter=False,
+                              beam_size=5, condition_on_previous_text=False, initial_prompt=prompt)
+    words = []
+    for li, seg in enumerate(segs):
+        for w in seg.words or []:
+            t = w.word.strip()
+            if t:
+                words.append({"w": t, "s": round(w.start, 3), "e": round(w.end, 3), "line": li})
+        print(f"  [{seg.start:6.2f}-{seg.end:6.2f}] {seg.text.strip()}", flush=True)
+    if lyrics:
+        words = apply_lyrics(words, open(lyrics, encoding="utf-8").read())
+    else:
+        words = resegment(words)
+    json.dump({"language": info.language, "words": words}, open(out, "w"), indent=1, ensure_ascii=False)
+    print(f"wrote {out} ({len(words)} words)")
+
+
+def resegment(words):
+    """Split recogniser segments into lyric-like lines: break at pauses and punctuation,
+    and cut lines longer than 9 words at their largest internal gap."""
+    if not words:
+        return words
+    lines, cur = [], [words[0]]
+    for prev, w in zip(words, words[1:]):
+        gap = w["s"] - prev["e"]
+        punct = prev["w"][-1:] in ".?!,;"
+        if w["line"] != prev["line"] or gap > 0.45 or (punct and len(cur) >= 3 and gap > 0.12):
+            lines.append(cur); cur = []
+        cur.append(w)
+    lines.append(cur)
+    out = []
+    while lines:
+        ln = lines.pop(0)
+        if len(ln) > 9:
+            k = max(range(3, len(ln) - 2), key=lambda j: ln[j]["s"] - ln[j - 1]["e"]
+                    + (0.15 if ln[j - 1]["w"][-1:] in ",.?!" else 0))
+            lines[0:0] = [ln[:k], ln[k:]]
+            continue
+        out.append(ln)
+    res = []
+    for li, ln in enumerate(out):
+        for w in ln:
+            res.append(dict(w, line=li))
+    return res
+
+
+def apply_lyrics(words, text):
+    """Replace recognised words by the official lyrics, keeping timings; lyric lines define `line`."""
+    import difflib
+    lw = []
+    for li, line in enumerate([l for l in text.splitlines() if l.strip() and not l.strip().startswith("[")]):
+        for tok in line.split():
+            lw.append((tok, li))
+    a = [bare(w["w"]) for w in words]
+    b = [bare(t) for t, _ in lw]
+    sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    out = []
+    for op, i1, i2, j1, j2 in sm.get_opcodes():
+        if op == "equal":
+            for k in range(i2 - i1):
+                out.append(dict(words[i1 + k], w=lw[j1 + k][0], line=lw[j1 + k][1]))
+        elif op == "replace":
+            # spread lyric words over the time span of the recognised ones
+            s, e = words[i1]["s"], words[i2 - 1]["e"]
+            n = j2 - j1
+            for k in range(n):
+                out.append({"w": lw[j1 + k][0], "s": round(s + (e - s) * k / n, 3),
+                            "e": round(s + (e - s) * (k + 1) / n, 3), "line": lw[j1 + k][1]})
+        elif op == "delete":
+            pass  # recognised filler not in lyrics
+        elif op == "insert":
+            s = out[-1]["e"] if out else (words[i1]["s"] if i1 < len(words) else 0)
+            e = words[i1]["s"] if i1 < len(words) else s + 0.3 * (j2 - j1)
+            e = max(e, s + 0.15 * (j2 - j1))
+            n = j2 - j1
+            for k in range(n):
+                out.append({"w": lw[j1 + k][0], "s": round(s + (e - s) * k / n, 3),
+                            "e": round(s + (e - s) * (k + 1) / n, 3), "line": lw[j1 + k][1]})
+    return out
+
+
+# --------------------------------------------------------------------------- 2. plan
+def plan(words_json, audio, out, snap=True):
+    words = json.load(open(words_json))["words"]
+    flux, fr = vocal_flux(audio)
+
+    def peak(t0, t1):
+        a, b = int(t0 * fr), int(t1 * fr)
+        if b <= a + 1 or a < 0 or b > len(flux):
+            return None, 0
+        k = a + int(np.argmax(flux[a:b]))
+        return k / fr, flux[k]
+
+    # snap onsets to the nearest strong vocal onset (+-60 ms)
+    if snap:
+        for i, w in enumerate(words):
+            t, v = peak(w["s"] - 0.06, w["s"] + 0.06)
+            if t is not None and v > 0.5:
+                lo = words[i - 1]["s"] + 0.05 if i else 0
+                w["s"] = round(max(lo, t), 3)
+    for i, w in enumerate(words):
+        nxt = words[i + 1]["s"] if i + 1 < len(words) else w["e"] + 0.5
+        w["hold"] = round(max(0.05, min(nxt, w["e"] + 0.6) - w["s"]), 3)
+        w["w"] = censor(w["w"])
+
+    # Big lines: the reference edits alternate a built-up small line with a short punchy line shown
+    # word-by-word in huge type. Rule (matches the reference on 16/16 lines):
+    #   big  if  <=5 words and the previous line was small,
+    #        or  <=6 words and the two previous lines were both small.
+    lines = []
+    for i, w in enumerate(words):
+        if not lines or w["line"] != words[lines[-1][-1]]["line"]:
+            lines.append([])
+        lines[-1].append(i)
+    kinds = []
+    for li, idx in enumerate(lines):
+        n = len(idx)
+        p1 = kinds[-1] if kinds else None
+        p2 = kinds[-2] if len(kinds) > 1 else None
+        isbig = li > 0 and ((n <= 5 and p1 == "small") or (n <= 6 and p1 == "small" and p2 == "small"))
+        kinds.append("big" if isbig else "small")
+    for idx, k in zip(lines, kinds):
+        for i in idx:
+            words[i]["big"] = k == "big"
+    # extra cuts on held words: strong vocal onsets inside a long hold (flip / syllable reveal)
+    for w in words:
+        w["flips"] = []
+        if w["hold"] < 0.48:
+            continue
+        pt, v = peak(w["s"] + 0.25, w["s"] + w["hold"] - 0.12)
+        if pt is not None and v > 0.8:
+            w["flips"].append(round(pt, 3))
+    json.dump({"words": words}, open(out, "w"), indent=1, ensure_ascii=False)
+    print(f"wrote {out}: {len(words)} words in {len(lines)} lines, {sum(w['big'] for w in words)} big, "
+          f"{sum(len(w['flips']) for w in words)} extra cuts")
+
+
+# --------------------------------------------------------------------------- fonts / text masks
+_font_cache = {}
+
+
+def font(name, size):
+    k = (name, int(size))
+    if k not in _font_cache:
+        _font_cache[k] = ImageFont.truetype(os.path.join(FONTS, name), int(size))
+    return _font_cache[k]
+
+
+def text_width(txt, fnt, track):
+    return fnt.getlength(txt) + track * fnt.size * max(0, len(txt) - 1)
+
+
+def draw_line(draw, x, y, txt, fnt, track, fill=255):
+    if not track:
+        draw.text((x, y), txt, font=fnt, fill=fill, anchor="ls")
+        return
+    for i, ch in enumerate(txt):
+        draw.text((x + fnt.getlength(txt[:i]) + track * fnt.size * i, y), ch, font=fnt, fill=fill, anchor="ls")
+
+
+def fit_size(name, track, txt, width):
+    lo, hi = 10, 1200
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if text_width(txt, font(name, mid), track) > width:
+            hi = mid
+        else:
+            lo = mid
+    return lo
+
+
+def cap_height(name, size, xscale=1.0):
+    f = font(name, size)
+    b = f.getbbox("H", anchor="ls")
+    return -b[1]
+
+
+def fit_cap(name, cap):
+    lo, hi = 10, 2000
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if cap_height(name, mid) > cap:
+            hi = mid
+        else:
+            lo = mid
+    return lo
+
+
+# --------------------------------------------------------------------------- styles
+def roughen(mask, amount, seed=0):
+    """Hand-cut / letterpress edge: blur, add low-frequency noise, re-threshold."""
+    rng = np.random.default_rng(seed)
+    a = np.asarray(mask.filter(ImageFilter.GaussianBlur(amount)), np.float32)
+    nz = rng.normal(0, 1, (H // 24, W // 24)).astype(np.float32)
+    nz = np.asarray(Image.fromarray(nz).resize((W, H), Image.BICUBIC))
+    a = np.clip((a - 128 + nz * 34) * 6 + 128, 0, 255).astype(np.uint8)
+    return Image.fromarray(a).filter(ImageFilter.GaussianBlur(0.8))
+
+
+def vgrad(stops, color):
+    """vertical gradient: stops = [(y, factor)], color = base rgb (at factor 1)."""
+    ys = np.arange(H)
+    f = np.interp(ys, [s[0] for s in stops], [s[1] for s in stops])
+    img = np.clip(np.outer(f, np.array(color, float))[:, None, :].repeat(W, 1), 0, 255)
+    return img
+
+
+class Style:
+    name = ""
+    max_lines = 2
+    max_width = 1200
+    small_upper = False
+    big_upper = True
+    big_max_w = 1720
+    zoom_exit = False
+    zoom_enter_big = False
+    blur_small = False
+    star = False
+
+    def __init__(self, handle=None):
+        self.handle = handle
+        self.setup()
+
+    # mask for a screen
+    def small_mask(self, text, full=None):
+        """full: the whole chunk this text grows into, so line breaks stay put while words are added."""
+        f = font(self.small_font, self.small_size)
+        lay = self.layout(full or text) or self.wrap(text, f)
+        n = len(text.split(" "))
+        lines, used = [], 0
+        for ln in lay:
+            toks = ln.split(" ")
+            take = toks[:max(0, n - used)]
+            used += len(take)
+            if take:
+                lines.append(" ".join(take))
+        img = Image.new("L", (W, H), 0)
+        d = ImageDraw.Draw(img)
+        pitch = self.small_pitch
+        y0 = H / 2 - (len(lines) - 1) * pitch / 2 + self.small_base
+        for i, ln in enumerate(lines):
+            tw = text_width(ln, f, self.small_track)
+            draw_line(d, (W - tw) / 2, y0 + i * pitch, ln, f, self.small_track)
+        return img
+
+    def wrap(self, text, f):
+        words, lines = text.split(" "), [""]
+        for w in words:
+            cand = (lines[-1] + " " + w).strip()
+            if text_width(cand, f, self.small_track) <= self.max_width or not lines[-1]:
+                lines[-1] = cand
+            else:
+                lines.append(w)
+        return lines
+
+    def layout(self, text):
+        """One line if it fits; otherwise two lines split near the middle word (after punctuation
+        when possible) - the way the reference edits break their lines. None if it can't fit."""
+        f = font(self.small_font, self.small_size)
+        ok = lambda s: text_width(s, f, self.small_track) <= self.max_width
+        toks = text.split(" ")
+        if ok(text):
+            return [text]
+        if self.max_lines < 2 or len(toks) < 2:
+            return None
+        best = None
+        for k in range(1, len(toks)):
+            a, b = " ".join(toks[:k]), " ".join(toks[k:])
+            if not (ok(a) and ok(b)):
+                continue
+            score = abs(k - math.ceil(len(toks) / 2)) - (1.5 if toks[k - 1][-1:] in ",.?!;" else 0)
+            if best is None or score < best[0]:
+                best = (score, [a, b])
+        return best[1] if best else None
+
+    def fits(self, text):
+        return self.layout(text) is not None
+
+    def big_mask(self, text, ref=None):
+        """ref: full word, so a partial reveal keeps the full word's layout (type-on)."""
+        ref = ref or text
+        f = font(self.big_font, self.big_size)
+        tw = text_width(ref, f, self.big_track) * self.big_xscale
+        scale = min(1.0, self.big_max_w / tw)
+        size = max(20, int(self.big_size * scale))
+        if getattr(self, "fill_width", None):   # rowxzy: every word fills the width, up to a max size
+            size = min(fit_size(self.big_font, self.big_track, ref, self.fill_width), self.big_size_max)
+        f = font(self.big_font, size)
+        tw_ref = text_width(ref, f, self.big_track)
+        canvas_w = int(tw_ref + size)
+        layer = Image.new("L", (canvas_w, H), 0)
+        d = ImageDraw.Draw(layer)
+        draw_line(d, size / 2, H / 2 + self.big_base * size / self.big_size, text, f, self.big_track)
+        if self.big_xscale != 1.0:
+            layer = layer.resize((max(1, int(canvas_w * self.big_xscale)), H), Image.LANCZOS)
+        img = Image.new("L", (W, H), 0)
+        img.paste(layer, (int((W - layer.width) / 2), 0))
+        if getattr(self, "rough", 0):
+            img = roughen(img, self.rough, seed=hash(ref) & 0xffff)
+        return img
+
+    def case_small(self, t):
+        return t.upper() if self.small_upper else t.lower()
+
+    def case_big(self, t):
+        return t.upper() if self.big_upper else t.lower()
+
+
+class Rowxzy(Style):
+    name = "rowxzy"
+    small_font, big_font = "Roboto_Condensed_400.ttf", "Inter_Tight_700.ttf"
+    small_track, big_track = 0.0, -0.045
+    max_width, max_lines = 840, 2
+    big_upper = False
+    big_max_w = 1640
+
+    def setup(self):
+        self.small_size = fit_size(self.small_font, self.small_track, "and it's running through", 793)
+        self.small_pitch = self.small_size * 1.13
+        self.small_base = self.small_size * 0.30
+        self.big_size = fit_size(self.big_font, self.big_track, "joeldo,", 1536)
+        self.fill_width = 1530
+        self.big_size_max = fit_size(self.big_font, self.big_track, "at", 960)
+        self.big_xscale = 1.0
+        self.big_base = self.big_size * 0.30
+        rng = np.random.default_rng(7)
+        base = vgrad([(0, 0.976), (H, 1.0)], (244, 244, 244))
+        # soft cloudy unevenness like the reference paper-white
+        blot = rng.normal(0, 1, (9, 16)).astype(np.float32)
+        blot = np.asarray(Image.fromarray(blot).resize((W, H), Image.BICUBIC))
+        base = base + blot[..., None] * 0.8
+        g = rng.normal(0, 0.7, (H, W)).astype(np.float32)
+        self.whites = [Image.fromarray(np.clip(base + g[..., None], 0, 255).astype(np.uint8))]
+        self.black = Image.new("RGB", (W, H), (0, 0, 0))
+
+    def colors(self, bgi, frame):
+        if bgi % 2 == 0:
+            return self.whites[(frame // 2) % len(self.whites)], (18, 18, 18)
+        return self.black, (237, 237, 237)
+
+
+class Ilyveex(Style):
+    name = "ilyveex"
+    small_font, big_font = "Poppins_600.ttf", "Anton_400.ttf"
+    small_track, big_track = -0.012, 0.0
+    max_width, max_lines = 1560, 2
+    big_max_w = 1760
+    zoom_exit = True
+    blur_small = True
+    star = True
+    rough = 3
+
+    def setup(self):
+        self.small_size = fit_size(self.small_font, self.small_track, "and it's running through", 1171)
+        self.small_pitch = self.small_size * 1.10
+        self.small_base = self.small_size * 0.32
+        self.big_size = fit_cap("Anton_400.ttf", 531)
+        nat = text_width("JOEL", font(self.big_font, self.big_size), self.big_track)
+        self.big_xscale = min(1.0, 912 / nat)
+        self.big_base = cap_height(self.big_font, self.big_size) / 2
+        prof = [(0, 0.81), (90, 0.865), (180, 0.92), (270, 0.98), (340, 1.0), (800, 1.0), (850, 0.985),
+                (900, 0.92), (990, 0.865), (H, 0.83)]
+        self.golds = [Image.fromarray(vgrad(prof, (196, 164, 108)).astype(np.uint8)),
+                      Image.fromarray(vgrad(prof, (228, 189, 126)).astype(np.uint8))]
+        nprof = [(0, 0.83), (180, 0.85), (300, 0.96), (360, 1.0), (800, 1.0), (900, 0.96), (H, 0.85)]
+        navy = vgrad(nprof, (3, 8, 53))
+        # gentle horizontal vignette
+        xs = np.linspace(-1, 1, W)
+        navy = navy * (1 - 0.10 * xs ** 4)[None, :, None]
+        self.navy = Image.fromarray(np.clip(navy, 0, 255).astype(np.uint8))
+        self.star_on_navy, self.star_on_gold = self.make_star(False), self.make_star(True)
+
+    def make_star(self, filled):
+        r, cx, cy = 15, W // 2, 1033
+        pts = []
+        for k in range(10):
+            a = -math.pi / 2 + k * math.pi / 5
+            rr = r if k % 2 == 0 else r * 0.45
+            pts.append((cx + rr * math.cos(a), cy + rr * math.sin(a)))
+        m = Image.new("L", (W, H), 0)
+        d = ImageDraw.Draw(m)
+        if filled:
+            d.polygon(pts, fill=255)
+        else:
+            d.polygon(pts, outline=150, width=2)
+        return m
+
+    def colors(self, bgi, frame):
+        if bgi % 2 == 0:
+            return self.navy, (218, 185, 141)
+        return self.golds[(bgi // 2) % 2], (4, 7, 43)
+
+
+class Syilvne(Style):
+    name = "syilvne"
+    small_font, big_font = "Playfair_Display_600.ttf", "Anton_400.ttf"
+    small_track, big_track = -0.03, 0.0
+    max_width, max_lines = 1560, 1
+    big_max_w = 1700
+    zoom_exit = True
+    zoom_enter_big = True
+
+    def setup(self):
+        self.small_size = fit_size(self.small_font, self.small_track, "and it's runnin'", 1077)
+        self.small_pitch = self.small_size * 1.1
+        self.small_base = self.small_size * 0.22
+        self.big_size = fit_cap(self.big_font, 623)
+        nat = text_width("BRAIN", font(self.big_font, self.big_size), self.big_track)
+        self.big_xscale = min(1.0, 1083 / nat)
+        self.big_base = cap_height(self.big_font, self.big_size) / 2
+        self.burg = Image.new("RGB", (W, H), (78, 0, 18))
+        self.greige = [Image.new("RGB", (W, H), (183, 179, 167)), Image.new("RGB", (W, H), (166, 160, 148))]
+
+    def colors(self, bgi, frame):
+        major, shade = bgi
+        if major == 0:
+            return self.burg, (174, 170, 154)
+        return self.greige[shade % 2], (78, 0, 18)
+
+
+STYLES = {"rowxzy": Rowxzy, "ilyveex": Ilyveex, "syilvne": Syilvne}
+
+
+# --------------------------------------------------------------------------- steps (what is on screen when)
+def build_steps(words, st):
+    """Return list of screens: dict(t, kind, text, ref, bg)."""
+    steps, phrase, prev_big = [], "", True
+    # split each small lyric line into balanced chunks that fit the style's text box
+    chunk_start = set()
+    i = 0
+    while i < len(words):
+        j = i
+        while j < len(words) and words[j]["line"] == words[i]["line"]:
+            j += 1
+        seg = [k for k in range(i, j) if not words[k]["big"]]
+        runs, cur = [], []
+        for k in seg:
+            if cur and k != cur[-1] + 1:
+                runs.append(cur); cur = []
+            cur.append(k)
+        if cur:
+            runs.append(cur)
+        for run in runs:
+            toks = [st.case_small(words[k]["w"]) for k in run]
+            n = 1
+            while True:
+                tot = sum(len(t) + 1 for t in toks)
+                bounds, acc, c = [0], 0, 1
+                for q, t in enumerate(toks):
+                    if acc >= tot * c / n and q > bounds[-1]:
+                        bounds.append(q); c += 1
+                    acc += len(t) + 1
+                parts = [toks[a:b] for a, b in zip(bounds, bounds[1:] + [len(toks)])]
+                if all(st.fits(" ".join(p)) for p in parts) or n >= len(toks):
+                    break
+                n += 1
+            for b in bounds:
+                chunk_start.add(run[b])
+        i = j
+    for i, w in enumerate(words):
+        t = w["s"]
+        flips = [] if isinstance(st, Syilvne) else w.get("flips", [])
+        if w["big"]:
+            word = st.case_big(w["w"])
+            reveal = isinstance(st, Ilyveex) and flips and len(re.sub(r"[^A-Za-z]", "", word)) >= 4
+            if reveal:
+                steps.append(dict(t=t, kind="big", text=word[:syllable_cut(word)], ref=word[:syllable_cut(word)]))
+            else:
+                steps.append(dict(t=t, kind="big", text=word, ref=word))
+            for ft in flips:
+                steps.append(dict(t=ft, kind="big", text=word, ref=word, cont=True))
+            phrase, prev_big = "", True
+            continue
+        word = st.case_small(w["w"])
+        gap = t - (words[i - 1]["e"] if i else 0)
+        newline = i > 0 and w["line"] != words[i - 1]["line"]
+        cand = (phrase + " " + word).strip()
+        if prev_big or not phrase or gap > 0.9 or newline or i in chunk_start or not st.fits(cand):
+            phrase, fresh = word, True
+        else:
+            phrase, fresh = cand, False
+        steps.append(dict(t=t, kind="small", text=phrase, ref=phrase, fresh=fresh))
+        for ft in flips:
+            steps.append(dict(t=ft, kind="small", text=phrase, ref=phrase, cont=True))
+        if fresh:
+            chunk_steps = []
+        chunk_steps.extend(steps[-1 - len(flips):])
+        for cs in chunk_steps:          # every step of the chunk is laid out like the full chunk
+            cs["ref"] = phrase
+        prev_big = False
+    # colour assignment
+    if isinstance(st, Syilvne):
+        major, shade = 0, 0
+        for k, s in enumerate(steps):
+            if k == 0:
+                major = 0
+            elif s["kind"] == "big" or s.get("fresh") or steps[k - 1]["kind"] == "big":
+                if not s.get("cont"):
+                    major ^= 1
+                shade = 0
+            else:
+                shade += 1 if major == 1 else 0
+            s["bg"] = (major, shade)
+    else:
+        for k, s in enumerate(steps):
+            s["bg"] = k + 1  # first screen is the opposite of the blank intro
+    return steps
+
+
+def syllable_cut(word):
+    """Index where to cut a word for the two-step reveal (JOEL|DO,): VC|CV and V|CV rules,
+    choosing the syllable boundary closest to the middle."""
+    idx = [j for j, ch in enumerate(word) if ch.isalpha() or ch == "*"]
+    letters = "".join(word[j] for j in idx).upper()
+    vow = [ch in "AEIOU*" or (ch == "Y" and k > 0 and not (k + 1 < len(letters) and letters[k + 1] in "AEIOU"))
+           for k, ch in enumerate(letters)]
+    cuts, i, n = [], 0, len(letters)
+    while i < n:
+        if vow[i]:
+            j = i
+            while j < n and vow[j]:
+                j += 1
+            k = j
+            while k < n and not vow[k]:
+                k += 1
+            if k < n and j < n:                       # consonant cluster letters[j:k] between vowels
+                cuts.append(j + 1 if k - j >= 2 else j)
+            i = k
+        else:
+            i += 1
+    if not cuts:
+        return len(word)
+    c = min(cuts, key=lambda c: abs(c - n * 0.6))
+    return idx[c - 1] + 1
+
+
+# --------------------------------------------------------------------------- 3. render
+def zoom(mask, s, cx, cy):
+    return mask.transform((W, H), Image.AFFINE, (1 / s, 0, cx - cx / s, 0, 1 / s, cy - cy / s),
+                          resample=Image.BILINEAR)
+
+
+def glyph_center(mask):
+    """A point inside the text (centre of mass of a middle column band) for zoom-through."""
+    a = np.asarray(mask)
+    cols = np.where(a.max(0) > 128)[0]
+    if len(cols) == 0:
+        return W / 2, H / 2
+    x0, x1 = cols.min(), cols.max()
+    mid = int(x0 + (x1 - x0) * 0.42)
+    band = a[:, max(0, mid - 40):mid + 40]
+    rows = np.where(band.max(1) > 128)[0]
+    cy = (rows.min() + rows.max()) / 2 if len(rows) else H / 2
+    return float(mid), float(cy)
+
+
+def render(plan_json, audio, style, out, handle=None, start=None, end=None, crf=14, preset="slow"):
+    st = STYLES[style](handle)
+    words = json.load(open(plan_json))["words"]
+    dur = audio_duration(audio)
+    t0 = start or 0.0
+    t1 = min(end or dur, dur)
+    steps = build_steps(words, st)
+    times = [s["t"] for s in steps]
+    nframes = int(round((t1 - t0) * FPS))
+
+    mask_cache = {}
+
+    def mask_for(s):
+        key = (s["kind"], s["text"], s["ref"])
+        if key not in mask_cache:
+            if len(mask_cache) > 64:
+                mask_cache.clear()
+            m = st.big_mask(s["text"], s["ref"]) if s["kind"] == "big" else st.small_mask(s["text"], s["ref"])
+            mask_cache[key] = m
+        return mask_cache[key]
+
+    handle_mask = None
+    if handle:
+        handle_mask = Image.new("L", (W, H), 0)
+        hf = font(st.small_font, 22)
+        ImageDraw.Draw(handle_mask).text((W / 2, 1046), handle, font=hf, fill=200, anchor="ms")
+
+    cmd = ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS),
+           "-i", "-", "-ss", f"{t0:.3f}", "-t", f"{t1 - t0:.3f}", "-i", audio,
+           "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-preset", preset, "-crf", str(crf),
+           "-profile:v", "high", "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709",
+           "-color_trc", "bt709", "-movflags", "+faststart", "-c:a", "aac", "-b:a", "320k", "-shortest", out]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    import bisect
+    blank_bg = 0 if not isinstance(st, Syilvne) else (0, 0)
+    for fi in range(nframes):
+        t = t0 + (fi + 0.5) / FPS
+        k = bisect.bisect_right(times, t) - 1
+        if k < 0:
+            bg, col = st.colors(blank_bg, fi)
+            frame = bg.copy()
+        else:
+            s = steps[k]
+            # clear the screen after long silence (> 2.5 s since the word ended)
+            nxt_t = steps[k + 1]["t"] if k + 1 < len(steps) else t1 + 10
+            last_word_end = max((w["e"] for w in words if w["s"] <= s["t"] + 1e-6), default=s["t"])
+            m = mask_for(s)
+            bg, col = st.colors(s["bg"], fi)
+            alpha_mul = 1.0
+            f_in = int((t - s["t"]) * FPS)              # frames since this screen started
+            f_out = int((nxt_t - t) * FPS)              # frames until next screen
+            hold = int((nxt_t - s["t"]) * FPS)
+            prev = steps[k - 1] if k > 0 else None
+            nxt = steps[k + 1] if k + 1 < len(steps) else None
+            if t - last_word_end > 2.5 and nxt_t - t > 0.3:
+                m = None
+            elif st.zoom_exit and s["kind"] == "big" and nxt and not nxt.get("cont") and f_out < 2 \
+                    and (nxt["kind"] == "small" and hold >= 4 or hold >= 7 and isinstance(st, Ilyveex)):
+                cx, cy = glyph_center(m)
+                m = zoom(m, [9.0, 3.4][f_out] if isinstance(st, Ilyveex) else [7.0, 2.6][f_out], cx, cy)
+            elif st.zoom_enter_big and s["kind"] == "big" and prev and prev["kind"] == "small" and f_in < 2 \
+                    and hold >= 5:
+                cx, cy = glyph_center(m)
+                m = zoom(m, [5.5, 2.2][f_in], cx, cy)
+            elif isinstance(st, Ilyveex) and s["kind"] == "small" and f_in < 1:
+                if prev and prev["kind"] == "big" and hold >= 4:
+                    m = zoom(m, 2.6, W / 2, H / 2)
+                elif hold >= 3:
+                    m = m.filter(ImageFilter.BoxBlur(0)).resize((W // 4, H), Image.BILINEAR) \
+                        .filter(ImageFilter.BoxBlur(6)).resize((W, H), Image.BILINEAR)
+                    alpha_mul = 0.75
+            frame = bg.copy()
+            if m is not None:
+                if alpha_mul != 1.0:
+                    m = m.point(lambda v: int(v * alpha_mul))
+                frame.paste(Image.new("RGB", (W, H), col), (0, 0), m)
+        if st.star:
+            on_navy = (k < 0) or (steps[k]["bg"] % 2 == 0)
+            if on_navy:
+                frame.paste(Image.new("RGB", (W, H), (150, 130, 100)), (0, 0), st.star_on_navy)
+            else:
+                frame.paste(Image.new("RGB", (W, H), (4, 7, 43)), (0, 0), st.star_on_gold)
+        if handle_mask is not None:
+            frame.paste(Image.new("RGB", (W, H), col), (0, 0), handle_mask.point(lambda v: v * 0.6))
+        proc.stdin.write(frame.tobytes())
+        if fi % 300 == 0:
+            print(f"  {style}: frame {fi}/{nframes}", flush=True)
+    proc.stdin.close()
+    if proc.wait() != 0:
+        raise SystemExit("ffmpeg failed")
+    print(f"wrote {out}")
+
+
+def run_styles(styles, plan_json, audio, outdir, name, handle, start, end, crf):
+    from multiprocessing import Process
+    procs = []
+    for s in styles:
+        p = Process(target=render, args=(plan_json, audio, s, os.path.join(outdir, f"{name}_{s}.mp4"),
+                                         handle, start, end, crf))
+        p.start(); procs.append(p)
+    for p in procs:
+        p.join()
+    if any(p.exitcode for p in procs):
+        raise SystemExit("a render failed")
+
+
+# --------------------------------------------------------------------------- cli
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    a = sub.add_parser("transcribe"); a.add_argument("audio"); a.add_argument("-o", "--out")
+    a.add_argument("--model", default="large-v3"); a.add_argument("--language"); a.add_argument("--lyrics")
+    b = sub.add_parser("plan"); b.add_argument("words"); b.add_argument("audio"); b.add_argument("-o", "--out")
+    b.add_argument("--no-snap", action="store_true")
+    c = sub.add_parser("render"); c.add_argument("plan"); c.add_argument("audio")
+    c.add_argument("--style", choices=list(STYLES) + ["all"], default="all"); c.add_argument("-o", "--outdir", default=".")
+    c.add_argument("--handle"); c.add_argument("--start", type=float); c.add_argument("--end", type=float)
+    c.add_argument("--crf", type=int, default=14)
+    d = sub.add_parser("all"); d.add_argument("audio"); d.add_argument("-o", "--outdir", default="out")
+    d.add_argument("--model", default="large-v3"); d.add_argument("--language"); d.add_argument("--lyrics")
+    d.add_argument("--handle"); d.add_argument("--start", type=float); d.add_argument("--end", type=float)
+    d.add_argument("--crf", type=int, default=14)
+    args = ap.parse_args()
+
+    if args.cmd == "transcribe":
+        transcribe(args.audio, args.out or os.path.splitext(args.audio)[0] + ".words.json",
+                   args.model, args.language, args.lyrics)
+    elif args.cmd == "plan":
+        plan(args.words, args.audio, args.out or args.words.replace(".words.json", "") + ".plan.json",
+             snap=not args.no_snap)
+    elif args.cmd == "render":
+        name = os.path.basename(args.plan).replace(".plan.json", "")
+        os.makedirs(args.outdir, exist_ok=True)
+        run_styles(list(STYLES) if args.style == "all" else [args.style], args.plan, args.audio,
+                   args.outdir, name, args.handle, args.start, args.end, args.crf)
+    elif args.cmd == "all":
+        os.makedirs(args.outdir, exist_ok=True)
+        name = os.path.splitext(os.path.basename(args.audio))[0]
+        wj = os.path.join(args.outdir, name + ".words.json")
+        pj = os.path.join(args.outdir, name + ".plan.json")
+        if not os.path.exists(wj):
+            transcribe(args.audio, wj, args.model, args.language, args.lyrics)
+        if not os.path.exists(pj):
+            plan(wj, args.audio, pj)
+        run_styles(list(STYLES), pj, args.audio, args.outdir, name, args.handle, args.start, args.end, args.crf)
+
+
+if __name__ == "__main__":
+    main()
