@@ -10,4 +10,6 @@
 - **Big (bold) words land on drops or strong beats, in every style** (user's rule). `plan` detects the beat
   grid, accents and drops (`rhythm()`), makes the words on drops/strong beats big and snaps them onto the beat.
   Applies to NEW songs only (s17 onwards): do not re-plan or re-render songs already delivered unless the user asks.
+- Sync: `plan` force-aligns the known words (MMS wav2vec2 via torchaudio `forced_align`, +0.04 s); median 13 ms
+  vs the reference cuts. Needs torch, torchaudio, transformers (setup script installs them); falls back to Whisper.
 - Workflow and measured effects are documented in `lyricvid/README.md`.

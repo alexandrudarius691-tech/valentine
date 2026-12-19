@@ -25,7 +25,11 @@ Pașii separați:
 
 Opțiuni: `--start/--end` (secunde) pentru un fragment, `--handle @numele_tau` pentru semnătura proprie, `--crf`.
 
-Sincronizare: Whisper pune începutul cuvintelor puțin prea devreme pe rap/cânt. Calibrat pe tăieturile exacte
+Sincronizare (din s17): aliniere forțată CTC (model MMS wav2vec2, multilingv) a textului cunoscut + 0,04 s.
+Pe melodia de test: eroare mediană 13–14 ms, 84–89% din cuvinte la cel mult 1 cadru, 97–98% la cel mult 3 cadre
+(înainte: ~35 ms). Necesită `pip install torch torchaudio transformers`; fără ele se folosește metoda veche.
+
+Metoda veche (rezervă): Whisper pune începutul cuvintelor puțin prea devreme pe rap/cânt. Calibrat pe tăieturile exacte
 din clipurile de referință, `plan` adaugă +0,22 s (`--offset`). Rezultat pe melodia de test: eroare mediană 30–40 ms (sub 1,5 cadre), 80–87% din cuvinte la cel mult
 3 cadre de tăieturile originale. Cu `--lyrics` textul e cel oficial, iar versurile dau ruperea pe rânduri.
 
