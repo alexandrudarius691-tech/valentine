@@ -75,6 +75,57 @@ def vocal_flux(path):
     return flux / (np.percentile(flux, 95) + 1e-9), 100
 
 
+def rhythm(path):
+    """Beat grid with per-beat strength, plus drops.
+    Returns dict(beats=[(t, strength 0..1)], strong=set(times), drops=[t], tempo=bpm, confidence)."""
+    y, sr = load_audio(path)
+    hop, n = sr // 100, 1024
+    if len(y) < n * 4:
+        return dict(beats=[], strong=set(), drops=[], tempo=0, confidence=0)
+    frames = np.lib.stride_tricks.sliding_window_view(y, n)[::hop] * np.hanning(n)
+    spec = np.abs(np.fft.rfft(frames, axis=1))
+    f = np.fft.rfftfreq(n, 1 / sr)
+    def band_flux(lo, hi):
+        b = np.log1p(spec[:, (f >= lo) & (f < hi)] * 20).sum(1)
+        return np.maximum(np.diff(b, prepend=b[:1]), 0)
+    env = band_flux(30, 150) / (np.percentile(band_flux(30, 150), 99) + 1e-9) \
+        + 0.5 * band_flux(2000, 7900) / (np.percentile(band_flux(2000, 7900), 99) + 1e-9)
+    env = np.convolve(env, [0.25, 0.5, 0.25], "same")
+    fr = 100
+    # tempo by autocorrelation, weighted towards 70-160 bpm
+    e = env - env.mean()
+    ac = np.correlate(e, e, "full")[len(e) - 1:]
+    lags = np.arange(30, 101)                                  # 200 .. 60 bpm
+    w = np.exp(-0.5 * (np.log2(60 * fr / lags / 115)) ** 2 / 0.55 ** 2)
+    sc = ac[lags] * w
+    P = int(lags[np.argmax(sc)])
+    conf = float(sc.max() / (ac[0] + 1e-9))
+    phase = max(range(P), key=lambda p: env[p::P].sum())
+    beats = []
+    for c in range(phase, len(env), P):                      # refine each beat to the local peak
+        a, b = max(0, c - 6), min(len(env), c + 7)
+        k = a + int(np.argmax(env[a:b]))
+        beats.append((k / fr, float(env[max(0, k - 3):k + 4].max())))
+    if not beats:
+        return dict(beats=[], strong=set(), drops=[], tempo=0, confidence=0)
+    vals = np.array([s for _, s in beats])
+    top = np.percentile(vals, 95) + 1e-9
+    beats = [(round(t, 3), float(min(1.0, s / top))) for t, s in beats]
+    thr = max(0.35, float(np.percentile([s for _, s in beats], 50)))   # upper half of the beats = accents
+    strong = {t for t, s in beats if s >= thr}
+    # drops: loudness jumps (next 0.8 s vs previous 1.5 s)
+    rms = np.sqrt((frames ** 2).mean(1))
+    rms = np.convolve(rms, np.ones(30) / 30, "same")
+    drops = []
+    for k in range(150, len(rms) - 80):
+        prev, nxt = rms[k - 150:k].mean(), rms[k:k + 80].mean()
+        if prev > 0 and nxt / prev > 1.7 and nxt > np.percentile(rms, 50):
+            t = k / fr
+            if not drops or t - drops[-1] > 3.0:
+                drops.append(round(t, 3))
+    return dict(beats=beats, strong=strong, drops=drops, tempo=round(60 * fr / P, 1), confidence=round(conf, 3))
+
+
 # --------------------------------------------------------------------------- 1. transcribe
 def transcribe(audio, out, model="large-v3", language=None, lyrics=None, prompt_file=None):
     from faster_whisper import WhisperModel
@@ -253,7 +304,7 @@ def plan(words_json, audio, out, snap=False, offset=0.22):
     for i, w in enumerate(words):
         nxt = words[i + 1]["s"] if i + 1 < len(words) else w["e"] + 0.5
         w["hold"] = round(max(0.05, min(nxt, w["e"] + 0.6) - w["s"]), 3)
-        w["w"] = censor(w["w"])
+        w["w"] = censor(re.sub(r"[()\[\]{}]", "", w["w"])).strip() or w["w"]   # ad-lib brackets not shown
 
     # Big lines: the reference edits alternate a built-up small line with a short punchy line shown
     # word-by-word in huge type. Rule (matches the reference on 16/16 lines):
@@ -274,6 +325,41 @@ def plan(words_json, audio, out, snap=False, offset=0.22):
     for idx, k in zip(lines, kinds):
         for i in idx:
             words[i]["big"] = k == "big"
+    # House rule (user): big words land on drops or strong beats, in every style.
+    rh = rhythm(audio)
+    on_beat = 0
+    if rh["beats"] and rh["confidence"] > 0.05:
+        bt = np.array([t for t, _ in rh["beats"]]); bs = np.array([s for _, s in rh["beats"]])
+        scores = []
+        for i, w in enumerate(words):
+            k = int(np.argmin(np.abs(bt - w["s"])))
+            d = abs(bt[k] - w["s"])
+            sc = 0.0
+            if d <= 0.12:                                       # on a beat: accent strength, strong beats first
+                sc = bs[k] * (1 - 0.5 * d / 0.12) + (0.5 if bt[k] in rh["strong"] else 0)
+            if len(re.sub(r"[^\w*]", "", w["w"])) <= 1:
+                sc *= 0.5                                       # single letters rarely carry a beat
+            scores.append([sc, i, float(bt[k]), d])
+        for dt in rh["drops"]:                                  # every drop gets the nearest word, on the drop
+            j = int(np.argmin([abs(w["s"] - dt) for w in words]))
+            if abs(words[j]["s"] - dt) <= 0.6:
+                scores[j][0] = 3.0; scores[j][2] = dt; scores[j][3] = 0.0
+        cap = max(1, int(round(0.30 * len(words))))
+        chosen = {i for sc, i, _, _ in sorted(scores, reverse=True)[:cap] if sc >= 0.2}
+        for sc, i, t_beat, d in scores:
+            w = words[i]
+            w["big"] = i in chosen
+            if w["big"]:                                        # land exactly on the beat / drop
+                lo = words[i - 1]["s"] + 2 / FPS if i else 0
+                hi = words[i + 1]["s"] - 2 / FPS if i + 1 < len(words) else 1e9
+                w["s"] = round(min(max(t_beat, lo), hi), 3)
+                w["beat"] = True
+                on_beat += 1
+        for i, w in enumerate(words):                           # holds after snapping
+            nxt = words[i + 1]["s"] if i + 1 < len(words) else w["e"] + 0.5
+            w["hold"] = round(max(0.05, min(nxt, w["e"] + 0.6) - w["s"]), 3)
+    rhythm_info = dict(tempo=rh["tempo"], confidence=rh["confidence"], drops=rh["drops"],
+                       strong_beats=len(rh["strong"]), big_on_beat=on_beat)
     # extra cuts on held words: strong vocal onsets inside a long hold (flip / syllable reveal)
     for w in words:
         w["flips"] = []
@@ -282,9 +368,10 @@ def plan(words_json, audio, out, snap=False, offset=0.22):
         pt, v = peak(w["s"] + 0.25, w["s"] + w["hold"] - 0.12)
         if pt is not None and v > 0.8:
             w["flips"].append(round(pt, 3))
-    json.dump({"words": words}, open(out, "w"), indent=1, ensure_ascii=False)
-    print(f"wrote {out}: {len(words)} words in {len(lines)} lines, {sum(w['big'] for w in words)} big, "
-          f"{sum(len(w['flips']) for w in words)} extra cuts")
+    json.dump({"words": words, "rhythm": rhythm_info}, open(out, "w"), indent=1, ensure_ascii=False)
+    print(f"wrote {out}: {len(words)} words in {len(lines)} lines, {sum(w['big'] for w in words)} big "
+          f"({rhythm_info['big_on_beat']} snapped to strong beats/drops), tempo {rhythm_info['tempo']} bpm, "
+          f"{len(rhythm_info['drops'])} drops, {sum(len(w['flips']) for w in words)} extra cuts")
 
 
 # --------------------------------------------------------------------------- fonts / text masks
