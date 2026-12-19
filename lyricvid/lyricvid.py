@@ -840,7 +840,7 @@ def render(plan_json, audio, style, out, handle=None, start=None, end=None, crf=
             f_in = (t - s["t"]) * FPS - (2 if s["zin"] else 0)   # frames since this screen landed
             bgkey = nxt["bg"] if (nxt is not None and nxt["lead"] and d_next < 1) else s["bg"]
             bg, col = st.colors(bgkey, fi)
-            if (t - last_end > 0.15 and is_syl) or (t - s["t"] > 2.5 and d_next > 9 and
+            if (is_syl and t - last_end > 0.15 and t1 - t < 0.47) or (t - s["t"] > 2.5 and d_next > 9 and
                                                      t - max(w["e"] for w in words if w["s"] <= s["t"] + 1e-6) > 2.5):
                 m = None                                    # blank after the last line / long instrumental
             elif is_ily and f_in < 1 and not s.get("cont") and not s["zin"]:
