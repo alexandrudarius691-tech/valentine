@@ -312,9 +312,14 @@ class Style:
     blur_small = False
     star = False
 
+    default_handle = None
+
     def __init__(self, handle=None):
-        self.handle = handle
+        self.handle = self.default_handle if handle is None else (handle or None)
         self.setup()
+
+    def draw_handle(self, frame, step, col):
+        pass
 
     # mask for a screen
     def small_mask(self, text, full=None):
@@ -432,6 +437,7 @@ class Rowxzy(Style):
         self.small_base = self.small_size * 0.30
         self.big_size = fit_size(self.big_font, self.big_track, "joeldo,", 1536)
         self.fill_width = 1530
+        self.handle_size = fit_size(self.small_font, 0.0, "@rowxzy", 110)
         self.big_size_max = fit_size(self.big_font, self.big_track, "at", 960)
         lo, hi = 20, 3000                      # Coolvetica size cap: x-height 515 px
         while hi - lo > 1:
@@ -485,6 +491,22 @@ class Rowxzy(Style):
         img = Image.new("L", (W, H), 0)
         img.paste(layer, (int(round(W / 2 - (x0 + x1) / 2)), int(round(540 + xh / 2 - base_y))))
         return img
+
+    default_handle = "@rowxzy"
+
+    def draw_handle(self, frame, step, col):
+        # reference: Arial Narrow, ~110 px wide, right edge on the text block's right edge,
+        # baseline 62 px under the last line; shown once the line is complete
+        if step is None or step["kind"] != "small" or step["text"] != step["ref"]:
+            return
+        f = font(self.small_font, self.small_size)
+        lines = self.layout(step["ref"]) or [step["ref"]]
+        right = (W + max(text_width(l, f, self.small_track) for l in lines)) / 2
+        base = H / 2 - (len(lines) - 1) * self.small_pitch / 2 + self.small_base + (len(lines) - 1) * self.small_pitch
+        hf = font(self.small_font, self.handle_size)
+        m = Image.new("L", (W, H), 0)
+        ImageDraw.Draw(m).text((right, base + 62), self.handle, font=hf, fill=235, anchor="rs")
+        frame.paste(Image.new("RGB", (W, H), col), (0, 0), m)
 
     def colors(self, bgi, frame):
         if bgi % 2 == 0:
@@ -566,8 +588,18 @@ class Syilvne(Style):
         nat = text_width("BRAIN", font(self.big_font, self.big_size), self.big_track)
         self.big_xscale = min(1.0, 1083 / nat)
         self.big_base = cap_height(self.big_font, self.big_size) / 2
+        self._hmask = None
         self.burg = Image.new("RGB", (W, H), (78, 0, 18))
         self.greige = [Image.new("RGB", (W, H), (183, 179, 167)), Image.new("RGB", (W, H), (166, 160, 148))]
+
+    default_handle = "@syilvne"
+
+    def draw_handle(self, frame, step, col):
+        if self._hmask is None:
+            hf = font(self.small_font, fit_size(self.small_font, -0.01, "@syilvne", 129))
+            self._hmask = Image.new("L", (W, H), 0)
+            ImageDraw.Draw(self._hmask).text((W / 2, 1050), self.handle, font=hf, fill=255, anchor="ms")
+        frame.paste(Image.new("RGB", (W, H), (83, 78, 75)), (0, 0), self._hmask)
 
     def colors(self, bgi, frame):
         major, shade = bgi
@@ -733,11 +765,8 @@ def render(plan_json, audio, style, out, handle=None, start=None, end=None, crf=
             mask_cache[key] = m
         return mask_cache[key]
 
-    handle_mask = None
-    if handle:
-        handle_mask = Image.new("L", (W, H), 0)
-        hf = font(st.small_font, 22)
-        ImageDraw.Draw(handle_mask).text((W / 2, 1046), handle, font=hf, fill=200, anchor="ms")
+    if handle is not None:
+        st.handle = handle or None             # --handle "" disables the signature
 
     cmd = ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS),
            "-i", "-", "-ss", f"{t0:.3f}", "-t", f"{t1 - t0:.3f}", "-i", audio,
@@ -828,8 +857,8 @@ def render(plan_json, audio, style, out, handle=None, start=None, end=None, crf=
                 frame.paste(Image.new("RGB", (W, H), (150, 130, 100)), (0, 0), st.star_on_navy)
             else:
                 frame.paste(Image.new("RGB", (W, H), (4, 7, 43)), (0, 0), st.star_on_gold)
-        if handle_mask is not None and col is not None:
-            frame.paste(Image.new("RGB", (W, H), col), (0, 0), handle_mask.point(lambda v: v * 0.6))
+        if st.handle:
+            st.draw_handle(frame, cur, col)
         # fades: syilvne opens from black (13 frames); ilyveex closes to black (13 frames)
         if is_syl and fi < 13 and t0 == 0:
             frame = Image.blend(Image.new("RGB", (W, H), 0), frame, fi / 13)
