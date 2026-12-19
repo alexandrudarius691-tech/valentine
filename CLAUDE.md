@@ -9,4 +9,5 @@
   (any name containing "coolvetica"); git-ignored, licensed font. Fallback until uploaded: Inter Tight Bold.
 - **Big (bold) words land on drops or strong beats, in every style** (user's rule). `plan` detects the beat
   grid, accents and drops (`rhythm()`), makes the words on drops/strong beats big and snaps them onto the beat.
+  Applies to NEW songs only (s17 onwards): do not re-plan or re-render songs already delivered unless the user asks.
 - Workflow and measured effects are documented in `lyricvid/README.md`.
