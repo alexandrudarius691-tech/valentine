@@ -5,4 +5,6 @@
   `lyricvid/fonts/ArialNarrow.ttf`, which is git-ignored on purpose (commercial Monotype font, public repo).
   In a fresh session ask the user to upload it again; until then the code falls back to the metric-compatible
   `LiberationSansNarrow-Regular.ttf`. Do not switch rowxzy to another font.
+- **rowxzy: big (emphasised) words are Coolvetica Rg** (user's rule). Font file goes in `lyricvid/fonts/`
+  (any name containing "coolvetica"); git-ignored, licensed font. Fallback until uploaded: Inter Tight Bold.
 - Workflow and measured effects are documented in `lyricvid/README.md`.

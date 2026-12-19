@@ -2,3 +2,4 @@ out/
 *.mp4
 __pycache__/
 fonts/ArialNarrow.ttf
+fonts/*[Cc]oolvetica*

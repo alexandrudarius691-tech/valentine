@@ -4,7 +4,7 @@ Pentru fiecare melodie generează 3 clipuri 1920×1080, 30 fps, cu audio-ul orig
 
 | stil | look |
 |---|---|
-| `rowxzy` | alb / negru, text mic în **Arial Narrow**, cuvinte uriașe Bold cu literă mică |
+| `rowxzy` | alb / negru, text mic în **Arial Narrow**, cuvinte uriașe în **Coolvetica Rg**, cu literă mică |
 | `ilyveex` | navy / auriu cu gradient, stea, blur la intrare, cuvinte mari pe silabe, zoom printr-o literă |
 | `syilvne` | burgund / greige, serif elegant, majuscule ultra-condensate, zoom de intrare și ieșire |
 

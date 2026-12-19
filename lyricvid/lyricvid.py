@@ -416,8 +416,12 @@ class Rowxzy(Style):
     # otherwise Liberation Sans Narrow (metric-compatible clone of Arial Narrow) is used.
     small_font = "ArialNarrow.ttf" if os.path.exists(os.path.join(FONTS, "ArialNarrow.ttf")) \
         else "LiberationSansNarrow-Regular.ttf"
-    big_font = "Inter_Tight_700.ttf"
-    small_track, big_track = 0.0, -0.045
+    # house rule: rowxzy big words are Coolvetica Rg. Put the font file (any name containing "coolvetica",
+    # .ttf/.otf) into fonts/; otherwise Inter Tight Bold is used as a stand-in.
+    big_font = next((f for f in sorted(os.listdir(FONTS)) if "coolvetica" in f.lower()
+                     and f.lower().endswith((".ttf", ".otf"))), "Inter_Tight_700.ttf")
+    small_track = 0.0
+    big_track = property(lambda self: 0.0 if "coolvetica" in self.big_font.lower() else -0.045)
     max_width, max_lines = 840, 2
     big_upper = False
     big_max_w = 1640
