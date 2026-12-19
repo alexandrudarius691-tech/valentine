@@ -412,7 +412,11 @@ class Style:
 
 class Rowxzy(Style):
     name = "rowxzy"
-    small_font, big_font = "Roboto_Condensed_400.ttf", "Inter_Tight_700.ttf"
+    # house rule: rowxzy lyric text is Arial Narrow. Drop ArialNarrow.ttf into fonts/ to use the real one;
+    # otherwise Liberation Sans Narrow (metric-compatible clone of Arial Narrow) is used.
+    small_font = "ArialNarrow.ttf" if os.path.exists(os.path.join(FONTS, "ArialNarrow.ttf")) \
+        else "LiberationSansNarrow-Regular.ttf"
+    big_font = "Inter_Tight_700.ttf"
     small_track, big_track = 0.0, -0.045
     max_width, max_lines = 840, 2
     big_upper = False
