@@ -26,8 +26,8 @@ Pașii separați:
 Opțiuni: `--start/--end` (secunde) pentru un fragment, `--handle @numele_tau` pentru semnătura proprie, `--crf`.
 
 Sincronizare: Whisper pune începutul cuvintelor puțin prea devreme pe rap/cânt. Calibrat pe tăieturile exacte
-din clipurile de referință, `plan` adaugă +0,30 s (`--offset`). Rezultat: eroare mediană de 40 ms (sub 1,5 cadre),
-72% din cuvinte la cel mult 2 cadre de original. Cu `--lyrics` textul e cel oficial, iar versurile dau ruperea pe rânduri.
+din clipurile de referință, `plan` adaugă +0,22 s (`--offset`). Rezultat pe melodia de test: eroare mediană 30–40 ms (sub 1,5 cadre), 80–87% din cuvinte la cel mult
+3 cadre de tăieturile originale. Cu `--lyrics` textul e cel oficial, iar versurile dau ruperea pe rânduri.
 
 Reguli preluate din editurile de referință:
 - versurile alternează: un vers construit mic, cuvânt cu cuvânt, apoi un vers scurt afișat mare, cuvânt cu cuvânt
@@ -35,3 +35,14 @@ Reguli preluate din editurile de referință:
 - fiecare cuvânt nou schimbă fundalul; pe o silabă ținută lung se adaugă o tăietură pe debutul vocal;
 - versul pe două rânduri se rupe la jumătate (după virgulă, dacă există);
 - cenzură cu asterisc (b*tch, n*gga, h*e, ...).
+
+Efecte măsurate cadru cu cadru pe referințe și reproduse:
+- `rowxzy`: tăieturi seci, fără mișcare; inversare alb/negru pe fiecare cuvânt; ~1 din 10 tăieturi schimbă
+  fundalul cu un cadru înaintea textului; intro: 4 cadre negre, apoi alb gol.
+- `ilyveex`: flicker continuu al fundalului, 2 cadre aprins / 2 stins (auriu ×0,865, navy ×0,77);
+  zoom de intrare la fiecare vers nou și cuvânt mare: 2 cadre de la ~20× pe o literă, pornind pe silabă;
+  primul cadru al celorlalte ecrane +1,5% scale, blur și 80% opacitate; cuvinte mari pe silabe; fade to black
+  de 13 cadre la final.
+- `syilvne`: același zoom de intrare; zoom lent continuu cu ease-out pe fiecare ecran (+9% text mic,
+  +4% cuvinte mari, τ = 12 cadre); fraza mică dimensionată să umple lățimea; intro cu fade din negru de
+  13 cadre, apoi burgund, apoi gri.

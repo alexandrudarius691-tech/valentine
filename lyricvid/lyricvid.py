@@ -165,7 +165,7 @@ def apply_lyrics(words, text):
 
 
 # --------------------------------------------------------------------------- 2. plan
-def plan(words_json, audio, out, snap=False, offset=0.30):
+def plan(words_json, audio, out, snap=False, offset=0.22):
     words = json.load(open(words_json))["words"]
     flux, fr = vocal_flux(audio)
 
@@ -177,7 +177,7 @@ def plan(words_json, audio, out, snap=False, offset=0.30):
         return k / fr, flux[k]
 
     # Whisper places word starts early on sung/rapped vocals: measured against the frame-exact cuts
-    # of the reference edits the best fit is a constant +0.30 s (median error 45 ms).
+    # of the reference edits the best fit is a constant +0.22 s (median error 30 ms).
     if offset:
         prev = -1.0
         for w in words:
@@ -308,8 +308,7 @@ class Style:
     small_upper = False
     big_upper = True
     big_max_w = 1720
-    zoom_exit = False
-    zoom_enter_big = False
+    entry_zoom = False
     blur_small = False
     star = False
 
@@ -320,7 +319,11 @@ class Style:
     # mask for a screen
     def small_mask(self, text, full=None):
         """full: the whole chunk this text grows into, so line breaks stay put while words are added."""
-        f = font(self.small_font, self.small_size)
+        size = self.small_size
+        if getattr(self, "fill_small", None):
+            size = min(self.small_size_max, fit_size(self.small_font, self.small_track, full or text, self.fill_small))
+            size = max(size, self.small_size)
+        f = font(self.small_font, size)
         lay = self.layout(full or text) or self.wrap(text, f)
         n = len(text.split(" "))
         lines, used = [], 0
@@ -332,8 +335,8 @@ class Style:
                 lines.append(" ".join(take))
         img = Image.new("L", (W, H), 0)
         d = ImageDraw.Draw(img)
-        pitch = self.small_pitch
-        y0 = H / 2 - (len(lines) - 1) * pitch / 2 + self.small_base
+        pitch = self.small_pitch * size / self.small_size
+        y0 = H / 2 - (len(lines) - 1) * pitch / 2 + self.small_base * size / self.small_size
         for i, ln in enumerate(lines):
             tw = text_width(ln, f, self.small_track)
             draw_line(d, (W - tw) / 2, y0 + i * pitch, ln, f, self.small_track)
@@ -364,13 +367,18 @@ class Style:
             a, b = " ".join(toks[:k]), " ".join(toks[k:])
             if not (ok(a) and ok(b)):
                 continue
-            score = abs(k - math.ceil(len(toks) / 2)) - (1.5 if toks[k - 1][-1:] in ",.?!;" else 0)
+            # balanced by characters, first line slightly longer, break after punctuation when possible
+            score = abs(len(a) - len(b) - 2) - (6 if toks[k - 1][-1:] in ",.?!;" else 0)
             if best is None or score < best[0]:
                 best = (score, [a, b])
         return best[1] if best else None
 
     def fits(self, text):
         return self.layout(text) is not None
+
+    def small_lines(self, s):
+        lay = self.layout(s["ref"])
+        return len(lay) if lay else 1
 
     def big_mask(self, text, ref=None):
         """ref: full word, so a partial reveal keeps the full word's layout (type-on)."""
@@ -441,7 +449,7 @@ class Ilyveex(Style):
     small_track, big_track = -0.012, 0.0
     max_width, max_lines = 1560, 2
     big_max_w = 1760
-    zoom_exit = True
+    entry_zoom = True
     blur_small = True
     star = True
     rough = 3
@@ -456,14 +464,17 @@ class Ilyveex(Style):
         self.big_base = cap_height(self.big_font, self.big_size) / 2
         prof = [(0, 0.81), (90, 0.865), (180, 0.92), (270, 0.98), (340, 1.0), (800, 1.0), (850, 0.985),
                 (900, 0.92), (990, 0.865), (H, 0.83)]
-        self.golds = [Image.fromarray(vgrad(prof, (196, 164, 108)).astype(np.uint8)),
-                      Image.fromarray(vgrad(prof, (228, 189, 126)).astype(np.uint8))]
+        gold = vgrad(prof, (225, 188, 124))
+        # constant 2-on / 2-off brightness flicker measured on the reference (gold x0.865, navy x0.77)
+        self.golds = [Image.fromarray(np.clip(gold, 0, 255).astype(np.uint8)),
+                      Image.fromarray(np.clip(gold * 0.865, 0, 255).astype(np.uint8))]
         nprof = [(0, 0.83), (180, 0.85), (300, 0.96), (360, 1.0), (800, 1.0), (900, 0.96), (H, 0.85)]
         navy = vgrad(nprof, (3, 8, 53))
         # gentle horizontal vignette
         xs = np.linspace(-1, 1, W)
         navy = navy * (1 - 0.10 * xs ** 4)[None, :, None]
-        self.navy = Image.fromarray(np.clip(navy, 0, 255).astype(np.uint8))
+        self.navys = [Image.fromarray(np.clip(navy * 1.04, 0, 255).astype(np.uint8)),
+                      Image.fromarray(np.clip(navy * 0.79, 0, 255).astype(np.uint8))]
         self.star_on_navy, self.star_on_gold = self.make_star(False), self.make_star(True)
 
     def make_star(self, filled):
@@ -482,9 +493,10 @@ class Ilyveex(Style):
         return m
 
     def colors(self, bgi, frame):
+        dim = (frame // 2) % 2
         if bgi % 2 == 0:
-            return self.navy, (218, 185, 141)
-        return self.golds[(bgi // 2) % 2], (4, 7, 43)
+            return self.navys[dim], (218, 185, 141)
+        return self.golds[dim], (4, 7, 43)
 
 
 class Syilvne(Style):
@@ -493,11 +505,12 @@ class Syilvne(Style):
     small_track, big_track = -0.03, 0.0
     max_width, max_lines = 1560, 1
     big_max_w = 1700
-    zoom_exit = True
-    zoom_enter_big = True
+    entry_zoom = True
 
     def setup(self):
         self.small_size = fit_size(self.small_font, self.small_track, "and it's runnin'", 1077)
+        self.fill_small = 1520
+        self.small_size_max = fit_size(self.small_font, self.small_track, "i'm in need", 1140)
         self.small_pitch = self.small_size * 1.1
         self.small_base = self.small_size * 0.22
         self.big_size = fit_cap(self.big_font, 623)
@@ -684,56 +697,95 @@ def render(plan_json, audio, style, out, handle=None, start=None, end=None, crf=
            "-color_trc", "bt709", "-movflags", "+faststart", "-c:a", "aac", "-b:a", "320k", "-shortest", out]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
     import bisect
-    blank_bg = 0 if not isinstance(st, Syilvne) else (0, 0)
+    is_ily, is_syl, is_row = isinstance(st, Ilyveex), isinstance(st, Syilvne), isinstance(st, Rowxzy)
+    blank_bg = (1, 0) if is_syl else 0
+    first_t = steps[0]["t"] if steps else t1
+    last_end = max((w["e"] for w in words), default=t1)
+    for k, s in enumerate(steps):
+        prev_t = steps[k - 1]["t"] if k else -9
+        s["held_prev"] = (s["t"] - prev_t) * FPS          # frames the previous screen was up
+        # entry zoom-through on every new line / big word (ilyveex, syilvne), as in the references
+        s["zin"] = st.entry_zoom and not s.get("cont") and (s["kind"] == "big" or s.get("fresh") or k == 0) \
+            and s["held_prev"] >= 5
+        # rowxzy: ~1 in 10 cuts flips the background one frame before the new text lands
+        s["lead"] = is_row and k > 0 and not s.get("cont") and (zlib_hash(s["text"] + str(k)) % 10 == 0) \
+            and s["held_prev"] >= 3
+
+    def compose(bg, col, m):
+        frame = bg.copy()
+        if m is not None:
+            frame.paste(Image.new("RGB", (W, H), col), (0, 0), m)
+        return frame
+
+    def zoom_scales(s, m):
+        a = np.asarray(m)
+        rows = np.where(a.max(1) > 128)[0]
+        lh = (rows.max() - rows.min()) if len(rows) else 200
+        if s["kind"] == "small" and st.small_lines(s) > 1:
+            lh /= 2.2
+        s1 = float(np.clip(1080 * 1.5 / max(lh, 1), 4.5, 30))
+        return [s1, max(2.0, s1 * 0.72)]
+
     for fi in range(nframes):
         t = t0 + (fi + 0.5) / FPS
         k = bisect.bisect_right(times, t) - 1
-        if k < 0:
-            bg, col = st.colors(blank_bg, fi)
+        nxt = steps[k + 1] if k + 1 < len(steps) else None
+        d_next = (nxt["t"] - t) * FPS if nxt else 1e9     # frames until next screen
+        col = None
+        f_cur = (t - steps[k]["t"]) * FPS if k >= 0 else 0
+        if k >= 0 and steps[k]["zin"] and f_cur < 2 and d_next >= 2:
+            # new line / big word lands through a zoom: 2 frames from huge, starting on the syllable
+            s = steps[k]
+            m = mask_for(s)
+            cx, cy = glyph_center(m)
+            sc = zoom_scales(s, m)[0 if f_cur < 1 else 1]
+            bg, col = st.colors(s["bg"], fi)
+            frame = compose(bg, col, zoom(m, sc, cx, cy))
+            cur = s
+        elif k < 0:
+            if is_row and fi < 4:
+                bg, col = st.colors(1, fi)
+            elif is_syl and t < min(0.43, first_t):
+                bg, col = st.colors((1, 0), fi)
+            elif is_syl and first_t > 0.9 and t > 0.43 and t < first_t - 0.27:
+                bg, col = st.colors((0, 0), fi)
+            else:
+                bg, col = st.colors(blank_bg, fi)
             frame = bg.copy()
+            cur = None
         else:
             s = steps[k]
-            # clear the screen after long silence (> 2.5 s since the word ended)
-            nxt_t = steps[k + 1]["t"] if k + 1 < len(steps) else t1 + 10
-            last_word_end = max((w["e"] for w in words if w["s"] <= s["t"] + 1e-6), default=s["t"])
+            cur = s
             m = mask_for(s)
-            bg, col = st.colors(s["bg"], fi)
-            alpha_mul = 1.0
-            f_in = int((t - s["t"]) * FPS)              # frames since this screen started
-            f_out = int((nxt_t - t) * FPS)              # frames until next screen
-            hold = int((nxt_t - s["t"]) * FPS)
-            prev = steps[k - 1] if k > 0 else None
-            nxt = steps[k + 1] if k + 1 < len(steps) else None
-            if t - last_word_end > 2.5 and nxt_t - t > 0.3:
-                m = None
-            elif st.zoom_exit and s["kind"] == "big" and nxt and not nxt.get("cont") and f_out < 2 \
-                    and (nxt["kind"] == "small" and hold >= 4 or hold >= 7 and isinstance(st, Ilyveex)):
-                cx, cy = glyph_center(m)
-                m = zoom(m, [9.0, 3.4][f_out] if isinstance(st, Ilyveex) else [7.0, 2.6][f_out], cx, cy)
-            elif st.zoom_enter_big and s["kind"] == "big" and prev and prev["kind"] == "small" and f_in < 2 \
-                    and hold >= 5:
-                cx, cy = glyph_center(m)
-                m = zoom(m, [5.5, 2.2][f_in], cx, cy)
-            elif isinstance(st, Ilyveex) and s["kind"] == "small" and f_in < 1:
-                if prev and prev["kind"] == "big" and hold >= 4:
-                    m = zoom(m, 2.6, W / 2, H / 2)
-                elif hold >= 3:
-                    m = m.filter(ImageFilter.BoxBlur(0)).resize((W // 4, H), Image.BILINEAR) \
-                        .filter(ImageFilter.BoxBlur(6)).resize((W, H), Image.BILINEAR)
-                    alpha_mul = 0.75
-            frame = bg.copy()
-            if m is not None:
-                if alpha_mul != 1.0:
-                    m = m.point(lambda v: int(v * alpha_mul))
-                frame.paste(Image.new("RGB", (W, H), col), (0, 0), m)
+            f_in = (t - s["t"]) * FPS - (2 if s["zin"] else 0)   # frames since this screen landed
+            bgkey = nxt["bg"] if (nxt is not None and nxt["lead"] and d_next < 1) else s["bg"]
+            bg, col = st.colors(bgkey, fi)
+            if (t - last_end > 0.15 and is_syl) or (t - s["t"] > 2.5 and d_next > 9 and
+                                                     t - max(w["e"] for w in words if w["s"] <= s["t"] + 1e-6) > 2.5):
+                m = None                                    # blank after the last line / long instrumental
+            elif is_ily and f_in < 1 and not s.get("cont") and not s["zin"]:
+                # entry: 1 frame, slightly larger, motion-blurred and faded
+                m = zoom(m, 1.015, W / 2, H / 2).resize((W // 4, H), Image.BILINEAR) \
+                    .filter(ImageFilter.BoxBlur(5)).resize((W, H), Image.BILINEAR).point(lambda v: int(v * 0.8))
+            elif is_syl:
+                # continuous ease-out push-in on every screen (+11 % small text, +5 % big words)
+                amp = 0.04 if s["kind"] == "big" else 0.09
+                sc = 1 + amp * (1 - math.exp(-max(0.0, f_in) / 12))
+                m = zoom(m, sc, W / 2, H / 2)
+            frame = compose(bg, col, m)
         if st.star:
-            on_navy = (k < 0) or (steps[k]["bg"] % 2 == 0)
-            if on_navy:
+            navy = (cur is None) or (cur["bg"] % 2 == 0)
+            if navy:
                 frame.paste(Image.new("RGB", (W, H), (150, 130, 100)), (0, 0), st.star_on_navy)
             else:
                 frame.paste(Image.new("RGB", (W, H), (4, 7, 43)), (0, 0), st.star_on_gold)
-        if handle_mask is not None:
+        if handle_mask is not None and col is not None:
             frame.paste(Image.new("RGB", (W, H), col), (0, 0), handle_mask.point(lambda v: v * 0.6))
+        # fades: syilvne opens from black (13 frames); ilyveex closes to black (13 frames)
+        if is_syl and fi < 13 and t0 == 0:
+            frame = Image.blend(Image.new("RGB", (W, H), 0), frame, fi / 13)
+        if is_ily and nframes - fi <= 13:
+            frame = Image.blend(Image.new("RGB", (W, H), 0), frame, max(0, (nframes - fi - 1) / 13))
         proc.stdin.write(frame.tobytes())
         if fi % 300 == 0:
             print(f"  {style}: frame {fi}/{nframes}", flush=True)
@@ -741,6 +793,11 @@ def render(plan_json, audio, style, out, handle=None, start=None, end=None, crf=
     if proc.wait() != 0:
         raise SystemExit("ffmpeg failed")
     print(f"wrote {out}")
+
+
+def zlib_hash(s):
+    import zlib
+    return zlib.crc32(s.encode())
 
 
 def run_styles(styles, plan_json, audio, outdir, name, handle, start, end, crf):
@@ -764,7 +821,7 @@ def main():
     a.add_argument("--model", default="large-v3"); a.add_argument("--language"); a.add_argument("--lyrics")
     b = sub.add_parser("plan"); b.add_argument("words"); b.add_argument("audio"); b.add_argument("-o", "--out")
     b.add_argument("--snap", action="store_true", help="snap onsets to vocal-band onsets")
-    b.add_argument("--offset", type=float, default=0.30, help="seconds added to Whisper word starts")
+    b.add_argument("--offset", type=float, default=0.22, help="seconds added to Whisper word starts")
     c = sub.add_parser("render"); c.add_argument("plan"); c.add_argument("audio")
     c.add_argument("--style", choices=list(STYLES) + ["all"], default="all"); c.add_argument("-o", "--outdir", default=".")
     c.add_argument("--handle"); c.add_argument("--start", type=float); c.add_argument("--end", type=float)
