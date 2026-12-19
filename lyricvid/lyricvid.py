@@ -123,7 +123,19 @@ def rhythm(path):
             t = k / fr
             if not drops or t - drops[-1] > 3.0:
                 drops.append(round(t, 3))
-    return dict(beats=beats, strong=strong, drops=drops, tempo=round(60 * fr / P, 1), confidence=round(conf, 3))
+    # stops: the beat cuts out (next 0.4 s at less than half the previous 0.6 s) - the hit right before
+    # the cut is an accent ("...it's KHIM" then silence, then the drop)
+    stops = []
+    rms_s = np.convolve(np.sqrt((frames ** 2).mean(1)), np.ones(5) / 5, "same")
+    for k in range(60, len(rms_s) - 40):
+        prev, nxt = rms_s[k - 60:k].mean(), rms_s[k:k + 40].mean()
+        if prev > np.percentile(rms_s, 40) and nxt < 0.5 * prev:
+            dk = np.diff(rms_s[k:k + 100])                     # the cut itself: steepest fall in the next 1 s
+            t = (k + int(np.argmin(dk))) / fr if len(dk) else k / fr
+            if not stops or t - stops[-1] > 1.5:
+                stops.append(round(t, 3))
+    return dict(beats=beats, strong=strong, drops=drops, stops=stops, tempo=round(60 * fr / P, 1),
+                confidence=round(conf, 3))
 
 
 ALIGN_MODEL = "MahmoudAshraf/mms-300m-1130-forced-aligner"
@@ -409,6 +421,15 @@ def plan(words_json, audio, out, snap=False, offset=0.22, align=True, align_offs
             if dd <= 0.25:                                      # never move a word away from its vocal:
                 scores[j][0] = 3.0                              # snap onto the drop only within 2-3 frames
                 scores[j][2], scores[j][3] = (dt, 0.0) if dd <= 0.08 else (words[j]["s"], 0.0)
+        for dt in rh["drops"]:                                  # pre-drop tag: last word sung in the break
+            stop = max([s for s in rh.get("stops", []) if s < dt] or [dt - 1.2])
+            pre = [j for j, w in enumerate(words) if max(stop, dt - 1.2) <= w["s"] < dt - 0.08]
+            if pre:
+                j = pre[-1]
+                scores[j][0] = max(scores[j][0], 3.0); scores[j][2] = words[j]["s"]; scores[j][3] = 0.0
+        for j, w in enumerate(words):                           # manual override from the words file
+            if w.get("force_big"):
+                scores[j][0] = 9.0; scores[j][2] = w["s"]; scores[j][3] = 0.0
         cap = max(1, int(round(0.30 * len(words))))
         chosen = {i for sc, i, _, _ in sorted(scores, reverse=True)[:cap] if sc >= 0.2}
         for sc, i, t_beat, d in scores:

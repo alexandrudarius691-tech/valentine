@@ -9,6 +9,8 @@
   (any name containing "coolvetica"); git-ignored, licensed font. Fallback until uploaded: Inter Tight Bold.
 - **Big (bold) words land on drops or strong beats, in every style** (user's rule). `plan` detects the beat
   grid, accents and drops (`rhythm()`), makes the words on drops/strong beats big and snaps them onto the beat.
+  Also big: the last word sung in the break right before a drop (e.g. the artist tag), at its own time;
+  a word can be forced big with "force_big": true in words.json. Never move a word more than 2-3 frames.
   Applies to NEW songs only (s17 onwards): do not re-plan or re-render songs already delivered unless the user asks.
 - Sync: `plan` force-aligns the known words (MMS wav2vec2 via torchaudio `forced_align`, +0.04 s); median 13 ms
   vs the reference cuts. Needs torch, torchaudio, transformers (setup script installs them); falls back to Whisper.
