@@ -1051,7 +1051,28 @@ FX = {"beatflip": "background also flips on strong beats between words",
       "mix": "accent words stay in the Arial Narrow line, set inline in Coolvetica at 2x"}
 
 
-def render(plan_json, audio, style, out, handle=None, start=None, end=None, crf=14, preset="slow", fx=None):
+class FootageReader:
+    """Video footage scaled to cover 1920x1080, looped, one RGB frame per output frame."""
+    def __init__(self, path, end=None):
+        import tempfile
+        self.tmp = tempfile.NamedTemporaryFile(suffix=".mp4", delete=False).name
+        vf = f"fps={FPS},scale='max({W},iw*{H}/ih)':'max({H},ih*{W}/iw)',crop={W}:{H},eq=contrast=1.08:saturation=1.1"
+        cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", path] + (["-t", str(end)] if end else []) + \
+              ["-an", "-vf", vf, "-c:v", "libx264", "-crf", "12", "-preset", "fast", self.tmp]
+        subprocess.run(cmd, check=True)
+        self.p = subprocess.Popen(["ffmpeg", "-nostdin", "-v", "error", "-stream_loop", "-1", "-i", self.tmp,
+                                   "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE)
+
+    def next(self):
+        raw = self.p.stdout.read(W * H * 3)
+        return Image.frombytes("RGB", (W, H), raw)
+
+    def close(self):
+        self.p.kill(); os.unlink(self.tmp)
+
+
+def render(plan_json, audio, style, out, handle=None, start=None, end=None, crf=14, preset="slow", fx=None,
+           footage=None, footage_end=None):
     st = STYLES[style](handle)
     words = json.load(open(plan_json))["words"]
     dur = audio_duration(audio)
@@ -1137,7 +1158,9 @@ def render(plan_json, audio, style, out, handle=None, start=None, end=None, crf=
         s1 = float(np.clip(1080 * 1.5 / max(lh, 1), 4.5, 30))
         return [s1, max(2.0, s1 * 0.72)]
 
+    feed = FootageReader(footage, footage_end) if footage else None   # scenes shown inside the big words
     for fi in range(nframes):
+        foot = feed.next() if feed else None
         t = t0 + (fi + 0.5) / FPS
         k = bisect.bisect_right(times, t) - 1
         nxt = steps[k + 1] if k + 1 < len(steps) else None
@@ -1187,7 +1210,14 @@ def render(plan_json, audio, style, out, handle=None, start=None, end=None, crf=
                 amp = 0.04 if s["kind"] == "big" else 0.09
                 sc = 1 + amp * (1 - math.exp(-max(0.0, f_in) / 12))
                 m = zoom(m, sc, W / 2, H / 2)
-            frame = compose(bg, col, m)
+            if foot is not None and s["kind"] == "big" and m is not None:
+                win = foot
+                if sum(col) > 382:                                  # dark background: lift the scene so the
+                    from PIL import ImageEnhance                    # letters still read
+                    win = Image.blend(ImageEnhance.Brightness(foot).enhance(1.7), Image.new("RGB", (W, H), col), 0.25)
+                frame = bg.copy(); frame.paste(win, (0, 0), m)      # the word is a window onto the scene
+            else:
+                frame = compose(bg, col, m)
         if st.star:
             navy = (cur is None) or (cur["bg"] % 2 == 0)
             if navy:
@@ -1210,6 +1240,8 @@ def render(plan_json, audio, style, out, handle=None, start=None, end=None, crf=
         if fi % 300 == 0:
             print(f"  {style}: frame {fi}/{nframes}", flush=True)
     proc.stdin.close()
+    if feed:
+        feed.close()
     if proc.wait() != 0:
         raise SystemExit("ffmpeg failed")
     print(f"wrote {out}")
