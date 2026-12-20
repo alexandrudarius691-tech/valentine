@@ -12,6 +12,7 @@
   Also big: the last word sung in the break right before a drop (e.g. the artist tag), at its own time;
   a word can be forced big with "force_big": true in words.json. Never move a word away from its vocal.
   Applies to NEW songs only (s17 onwards): do not re-plan or re-render songs already delivered unless the user asks.
-- Sync: `plan` force-aligns the known words (MMS wav2vec2 via torchaudio `forced_align`, +0.04 s); median 13 ms
+- Sync: `plan` force-aligns the known words (MMS wav2vec2 via torchaudio `forced_align`, +0.04 s); median 12.5 ms;
+  if the aligner puts a word > 0.4 s away from Whisper, the word starts at the letter cluster nearest Whisper
   vs the reference cuts. Needs torch, torchaudio, transformers (setup script installs them); falls back to Whisper.
 - Workflow and measured effects are documented in `lyricvid/README.md`.

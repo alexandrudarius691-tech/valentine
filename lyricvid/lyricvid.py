@@ -172,18 +172,40 @@ def align_words(audio, words):
     ali, _ = forced_align(em, torch.tensor([toks], dtype=torch.int32), blank=vocab["<blank>"])
     ali = ali[0].tolist()
     spans, k, prev = {}, -1, 0
+    tok_start = []                              # first frame of every token, in order
     for f, t in enumerate(ali):                 # walk the CTC path: a new token starts at a label change
         if t != 0 and (t != prev or (f > 0 and ali[f - 1] == 0)):
             k += 1
             if k < len(owner):
+                tok_start.append(f)
                 i = owner[k]
                 s, e = spans.get(i, (f, f))
                 spans[i] = (min(s, f), f)
         elif t != 0 and k >= 0 and k < len(owner):
             i = owner[k]; spans[i] = (spans[i][0], f)
         prev = t
-    return [(round(spans[i][0] / fps, 3), round((spans[i][1] + 1) / fps, 3)) if i in spans else None
-            for i in range(len(words))]
+    first_tok = {}
+    for j, i in enumerate(owner[:len(tok_start)]):
+        first_tok.setdefault(i, j)
+    out = []
+    for i in range(len(words)):
+        if i not in spans:
+            out.append(None); continue
+        s = spans[i][0]
+        # Sanity check against Whisper: if the aligner put (part of) the word far from where Whisper heard it,
+        # split the word's letters into clusters at pauses > 0.3 s and start at the cluster nearest Whisper.
+        est = words[i].get("s", None)
+        fr = [tok_start[j] for j, o in enumerate(owner[:len(tok_start)]) if o == i]
+        if est is not None and fr and abs(s / fps - (est + 0.22)) > 0.4:
+            clusters = [fr[0]]
+            for a_, b_ in zip(fr, fr[1:]):
+                if b_ - a_ > 15:
+                    clusters.append(b_)
+            best = min(clusters, key=lambda c: abs(c / fps - (est + 0.22)))
+            if abs(best / fps - (est + 0.22)) < abs(s / fps - (est + 0.22)):
+                s = best
+        out.append((round(s / fps, 3), round((spans[i][1] + 1) / fps, 3)))
+    return out
 
 
 # --------------------------------------------------------------------------- 1. transcribe
@@ -332,7 +354,8 @@ def apply_lyrics(words, text):
 
 
 # --------------------------------------------------------------------------- 2. plan
-def plan(words_json, audio, out, snap=False, offset=0.22, align=True, align_offset=0.04):
+def plan(words_json, audio, out, snap=False, offset=0.22, align=True, align_offset=0.04, big_cap=0.30, big_min=0.2,
+         beat_subdiv=1):
     words = json.load(open(words_json))["words"]
     # Forced alignment (MMS wav2vec2) of the known text: median error 13 ms vs the reference cuts
     # (89 % within 1 frame) - far better than Whisper's own word times (+0.22 s, ~35 ms).
@@ -407,6 +430,9 @@ def plan(words_json, audio, out, snap=False, offset=0.22, align=True, align_offs
             words[i]["big"] = k == "big"
     # House rule (user): big words land on drops or strong beats, in every style.
     rh = rhythm(audio)
+    if beat_subdiv == 2 and len(rh["beats"]) > 1:              # also the off-beats (8th notes) of slow songs
+        half = [((a[0] + b[0]) / 2, 0.8 * min(a[1], b[1])) for a, b in zip(rh["beats"], rh["beats"][1:])]
+        rh["beats"] = sorted(rh["beats"] + half)
     on_beat = 0
     if rh["beats"] and rh["confidence"] > 0.05:
         bt = np.array([t for t, _ in rh["beats"]]); bs = np.array([s for _, s in rh["beats"]])
@@ -435,8 +461,8 @@ def plan(words_json, audio, out, snap=False, offset=0.22, align=True, align_offs
         for j, w in enumerate(words):                           # manual override from the words file
             if w.get("force_big"):
                 scores[j][0] = 9.0; scores[j][2] = w["s"]; scores[j][3] = 0.0
-        cap = max(1, int(round(0.30 * len(words))))
-        chosen = {i for sc, i, _, _ in sorted(scores, reverse=True)[:cap] if sc >= 0.2}
+        cap = max(1, int(round(big_cap * len(words))))
+        chosen = {i for sc, i, _, _ in sorted(scores, reverse=True)[:cap] if sc >= big_min}
         for sc, i, t_beat, d in scores:
             w = words[i]
             w["big"] = i in chosen
@@ -1051,6 +1077,23 @@ FX = {"beatflip": "background also flips on strong beats between words",
       "mix": "accent words stay in the Arial Narrow line, set inline in Coolvetica at 2x"}
 
 
+class FootageClips:
+    """Footage held in memory (960x540, cover-cropped) for random access: every new big word opens on the
+    next scene start, so the words show different scenes."""
+    def __init__(self, path, end=None, scenes=None):
+        w, h = W // 2, H // 2
+        vf = f"fps={FPS},scale='max({w},iw*{h}/ih)':'max({h},ih*{w}/iw)',crop={w}:{h},eq=contrast=1.08:saturation=1.1"
+        raw = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", path] + (["-t", str(end)] if end else []) +
+                             ["-an", "-vf", vf, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True).stdout
+        self.frames = np.frombuffer(raw, np.uint8).reshape(-1, h, w, 3)
+        self.dur = len(self.frames) / FPS
+        self.scenes = sorted(scenes) if scenes else [0.0]
+
+    def at(self, t):
+        k = int(t * FPS) % len(self.frames)
+        return Image.fromarray(self.frames[k]).resize((W, H), Image.BILINEAR)
+
+
 class FootageReader:
     """Video footage scaled to cover 1920x1080, looped, one RGB frame per output frame."""
     def __init__(self, path, end=None):
@@ -1072,7 +1115,7 @@ class FootageReader:
 
 
 def render(plan_json, audio, style, out, handle=None, start=None, end=None, crf=14, preset="slow", fx=None,
-           footage=None, footage_end=None):
+           footage=None, footage_end=None, footage_scenes=None):
     st = STYLES[style](handle)
     words = json.load(open(plan_json))["words"]
     dur = audio_duration(audio)
@@ -1158,11 +1201,23 @@ def render(plan_json, audio, style, out, handle=None, start=None, end=None, crf=
         s1 = float(np.clip(1080 * 1.5 / max(lh, 1), 4.5, 30))
         return [s1, max(2.0, s1 * 0.72)]
 
-    feed = FootageReader(footage, footage_end) if footage else None   # scenes shown inside the big words
+    clips = FootageClips(footage, footage_end, footage_scenes) if (footage and footage_scenes) else None
+    feed = FootageReader(footage, footage_end) if (footage and not clips) else None   # scenes inside big words
+    if clips:                                                    # each new big word opens on the next scene
+        nb = -1
+        for s in steps:
+            if s["kind"] == "big" and not s.get("cont"):
+                nb += 1; s["scene0"] = clips.scenes[nb % len(clips.scenes)]; s["word_t"] = s["t"]
+            elif s["kind"] == "big":
+                s["scene0"], s["word_t"] = (steps[steps.index(s) - 1].get("scene0", 0.0),
+                                            steps[steps.index(s) - 1].get("word_t", s["t"]))
     for fi in range(nframes):
         foot = feed.next() if feed else None
         t = t0 + (fi + 0.5) / FPS
         k = bisect.bisect_right(times, t) - 1
+        if clips and k >= 0 and steps[k]["kind"] == "big":
+            sk = steps[k]
+            foot = clips.at(sk.get("scene0", 0.0) + (t - sk.get("word_t", sk["t"])))
         nxt = steps[k + 1] if k + 1 < len(steps) else None
         d_next = (nxt["t"] - t) * FPS if nxt else 1e9     # frames until next screen
         col = None
@@ -1278,6 +1333,9 @@ def main():
     b = sub.add_parser("plan"); b.add_argument("words"); b.add_argument("audio"); b.add_argument("-o", "--out")
     b.add_argument("--snap", action="store_true", help="snap onsets to vocal-band onsets")
     b.add_argument("--offset", type=float, default=0.22, help="seconds added to Whisper word starts")
+    b.add_argument("--big-cap", type=float, default=0.30, help="max share of big words")
+    b.add_argument("--big-min", type=float, default=0.2, help="min beat score for a big word")
+    b.add_argument("--beat-subdiv", type=int, default=1, help="2 = also off-beats (more big words)")
     c = sub.add_parser("render"); c.add_argument("plan"); c.add_argument("audio")
     c.add_argument("--fx", default="", help="rowxzy extras, comma separated: " + ", ".join(FX))
     c.add_argument("--style", choices=list(STYLES) + ["all"], default="all"); c.add_argument("-o", "--outdir", default=".")
@@ -1305,7 +1363,8 @@ def main():
               f"{len(d['words'])} words")
     elif args.cmd == "plan":
         plan(args.words, args.audio, args.out or args.words.replace(".words.json", "") + ".plan.json",
-             snap=args.snap, offset=args.offset)
+             snap=args.snap, offset=args.offset, big_cap=args.big_cap, big_min=args.big_min,
+             beat_subdiv=args.beat_subdiv)
     elif args.cmd == "render":
         name = os.path.basename(args.plan).replace(".plan.json", "")
         os.makedirs(args.outdir, exist_ok=True)
