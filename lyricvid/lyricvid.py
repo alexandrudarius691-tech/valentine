@@ -473,6 +473,7 @@ def font(name, size):
     return _font_cache[k]
 
 
+ACC = "\u0001"     # marks an accent word set inline in the big font (rowxzy "mix")
 GLUE = "\u2009"   # joins stuttered syllables ("abou-" + "bou-"): separate words in time, no visible space
 
 
@@ -557,6 +558,12 @@ class Style:
     def draw_handle(self, frame, step, col):
         pass
 
+    def line_width(self, s, f):
+        return text_width(s.replace(ACC, ""), f, self.small_track)
+
+    def draw_text(self, d, x, y, s, f):
+        draw_line(d, x, y, s.replace(ACC, ""), f, self.small_track)
+
     # mask for a screen
     def small_mask(self, text, full=None):
         """full: the whole chunk this text grows into, so line breaks stay put while words are added."""
@@ -578,10 +585,12 @@ class Style:
         img = Image.new("L", (W, H), 0)
         d = ImageDraw.Draw(img)
         pitch = self.small_pitch * size / self.small_size
+        if any(ACC in ln for ln in lines):
+            pitch *= 1.75                                   # room for the inline big-font accent
         y0 = H / 2 - (len(lines) - 1) * pitch / 2 + self.small_base * size / self.small_size
         for i, ln in enumerate(lines):
-            tw = text_width(ln, f, self.small_track)
-            draw_line(d, (W - tw) / 2, y0 + i * pitch, ln, f, self.small_track)
+            tw = self.line_width(ln, f)
+            self.draw_text(d, (W - tw) / 2, y0 + i * pitch, ln, f)
         return img
 
     def wrap(self, text, f):
@@ -598,7 +607,7 @@ class Style:
         """One line if it fits; otherwise two lines split near the middle word (after punctuation
         when possible) - the way the reference edits break their lines. None if it can't fit."""
         f = font(self.small_font, int(self.small_size * getattr(self, "min_scale", 1.0)))
-        ok = lambda s: text_width(s, f, self.small_track) <= self.max_width
+        ok = lambda s: self.line_width(s, f) <= self.max_width
         if "\n" in text:                                  # forced break from the plan
             parts = [p.strip() for p in text.split("\n")]
             return parts if len(parts) <= max(2, self.max_lines) and all(ok(p) for p in parts) else None
@@ -733,6 +742,34 @@ class Rowxzy(Style):
         return img
 
     default_handle = "@rowxzy"
+    mix = False
+    ACC_SCALE = 2.0                      # inline Coolvetica accent vs Arial Narrow body
+
+    def _tokens(self, s):
+        return re.findall("[^ " + GLUE + "]+[ " + GLUE + "]?", s)
+
+    def line_width(self, s, f):
+        if ACC not in s:
+            return text_width(s, f, self.small_track)
+        fa = font(self.big_font, int(f.size * self.ACC_SCALE))
+        w = 0.0
+        for tok in self._tokens(s):
+            word, sep = tok.rstrip(" " + GLUE), tok[len(tok.rstrip(" " + GLUE)):]
+            w += text_width(word[1:], fa, 0) if word.startswith(ACC) else text_width(word, f, self.small_track)
+            w += f.getlength(" ") if sep == " " else 0
+        return w
+
+    def draw_text(self, d, x, y, s, f):
+        if ACC not in s:
+            return draw_line(d, x, y, s, f, self.small_track)
+        fa = font(self.big_font, int(f.size * self.ACC_SCALE))
+        for tok in self._tokens(s):
+            word, sep = tok.rstrip(" " + GLUE), tok[len(tok.rstrip(" " + GLUE)):]
+            if word.startswith(ACC):
+                d.text((x, y), word[1:], font=fa, fill=255, anchor="ls"); x += text_width(word[1:], fa, 0)
+            else:
+                draw_line(d, x, y, word, f, self.small_track); x += text_width(word, f, self.small_track)
+            x += f.getlength(" ") if sep == " " else 0
 
     def draw_handle(self, frame, step, col):
         # reference: Arial Narrow, ~110 px wide, right edge on the text block's right edge,
@@ -741,7 +778,7 @@ class Rowxzy(Style):
             return
         f = font(self.small_font, self.small_size)
         lines = self.layout(step["ref"]) or [step["ref"]]
-        right = (W + max(text_width(l, f, self.small_track) for l in lines)) / 2
+        right = (W + max(self.line_width(l, f) for l in lines)) / 2
         base = H / 2 - (len(lines) - 1) * self.small_pitch / 2 + self.small_base + (len(lines) - 1) * self.small_pitch
         hf = font(self.small_font, self.handle_size)
         m = Image.new("L", (W, H), 0)
@@ -863,7 +900,8 @@ def build_steps(words, st):
         j = i
         while j < len(words) and words[j]["line"] == words[i]["line"]:
             j += 1
-        seg = [k for k in range(i, j) if not words[k]["big"]]
+        mixm = getattr(st, "mix", False)
+        seg = [k for k in range(i, j) if not words[k]["big"] or mixm]
         runs, cur = [], []
         for k in seg:
             if cur and (k != cur[-1] + 1 or words[k].get("br")):   # forced break starts a new piece
@@ -872,7 +910,7 @@ def build_steps(words, st):
         if cur:
             runs.append(cur)
         for run in runs:
-            toks = [st.case_small(words[k]["w"]) for k in run]
+            toks = [(ACC if (mixm and words[k]["big"]) else "") + st.case_small(words[k]["w"]) for k in run]
             n = 1
             while True:
                 tot = sum(len(t) + 1 for t in toks)
@@ -895,6 +933,8 @@ def build_steps(words, st):
     for i, w in enumerate(words):
         t = w["s"]
         flips = [] if isinstance(st, Syilvne) else w.get("flips", [])
+        if w["big"] and getattr(st, "mix", False):
+            w = dict(w, w=ACC + st.case_small(w["w"]), big=False)
         if w["big"]:
             word = st.case_big(w["w"])
             reveal = isinstance(st, Ilyveex) and flips and len(re.sub(r"[^A-Za-z]", "", word)) >= 4
@@ -906,7 +946,7 @@ def build_steps(words, st):
                 steps.append(dict(t=ft, kind="big", text=word, ref=word, cont=True))
             phrase, prev_big = "", True
             continue
-        word = st.case_small(w["w"])
+        word = w["w"] if w["w"].startswith(ACC) else st.case_small(w["w"])
         gap = t - (words[i - 1]["e"] if i else 0)
         newline = i > 0 and w["line"] != words[i - 1]["line"]
         forced = w.get("br") and phrase
@@ -1007,7 +1047,8 @@ def motion_blur(mask, px):
 FLASH_LEVEL = 0.15     # black flash strength (user: 15 %)
 FX = {"beatflip": "background also flips on strong beats between words",
       "flash": "black flash (15 %, 2 frames) on every beat and drop, across the whole video",
-      "mblur": "short horizontal motion blur when a new screen lands"}
+      "mblur": "short horizontal motion blur when a new screen lands",
+      "mix": "accent words stay in the Arial Narrow line, set inline in Coolvetica at 2x"}
 
 
 def render(plan_json, audio, style, out, handle=None, start=None, end=None, crf=14, preset="slow", fx=None):
@@ -1016,8 +1057,13 @@ def render(plan_json, audio, style, out, handle=None, start=None, end=None, crf=
     dur = audio_duration(audio)
     t0 = start or 0.0
     t1 = min(end or dur, dur)
-    steps = build_steps(words, st)
     fx = set(fx or []) if isinstance(st, Rowxzy) else set()      # extra effects: rowxzy only
+    if "mix" in fx:
+        st.mix = True
+        k = 1.35                                                  # mixed lines carry the screen: bigger body
+        st.small_size = int(st.small_size * k); st.small_pitch *= k; st.small_base *= k
+        st.max_width = 1500                                       # inline accents need a wider line
+    steps = build_steps(words, st)
     flash_times = []
     if fx & {"beatflip", "flash"}:
         rh = rhythm(audio)
