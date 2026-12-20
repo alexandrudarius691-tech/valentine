@@ -997,13 +997,50 @@ def glyph_center(mask):
     return float(mid), float(cy)
 
 
-def render(plan_json, audio, style, out, handle=None, start=None, end=None, crf=14, preset="slow"):
+def motion_blur(mask, px):
+    """Horizontal motion blur of a text mask over `px` pixels (average of shifted copies)."""
+    a = np.asarray(mask, np.float32)
+    n = 6
+    acc = np.zeros_like(a)
+    for i in range(n):
+        acc += np.roll(a, int(round(-px / 2 + px * i / (n - 1))), axis=1)
+    return Image.fromarray((acc / n).astype(np.uint8))
+
+
+FLASH_LEVEL = 0.15     # black flash strength (user: 15 %)
+FX = {"beatflip": "background also flips on strong beats between words",
+      "flash": "black flash (15 %, 2 frames) on every beat and drop, across the whole video",
+      "mblur": "short horizontal motion blur when a new screen lands"}
+
+
+def render(plan_json, audio, style, out, handle=None, start=None, end=None, crf=14, preset="slow", fx=None):
     st = STYLES[style](handle)
     words = json.load(open(plan_json))["words"]
     dur = audio_duration(audio)
     t0 = start or 0.0
     t1 = min(end or dur, dur)
     steps = build_steps(words, st)
+    fx = set(fx or []) if isinstance(st, Rowxzy) else set()      # extra effects: rowxzy only
+    flash_times = []
+    if fx & {"beatflip", "flash"}:
+        rh = rhythm(audio)
+        if "beatflip" in fx:                                   # colour change on strong beats between words
+            import bisect as _b
+            for b in sorted(rh["strong"]):
+                ts = [s["t"] for s in steps]
+                if b < t0 or b > t1 or any(abs(b - x) < 0.12 for x in ts):
+                    continue
+                k = _b.bisect_right(ts, b) - 1
+                if k < 0:
+                    continue
+                steps.insert(k + 1, dict(steps[k], t=round(b, 3), cont=True, fresh=False))
+            for k, s in enumerate(steps):                       # rowxzy colour = parity of the cut
+                s["bg"] = k + 1
+        if "flash" in fx:                                      # black flash on every beat + drops, whole video
+            cand = sorted(set(rh["drops"]) | {t for t, _ in rh["beats"]})
+            for t in cand:
+                if not flash_times or t - flash_times[-1] >= 0.25:
+                    flash_times.append(t)
     times = [s["t"] for s in steps]
     nframes = int(round((t1 - t0) * FPS))
 
@@ -1100,6 +1137,8 @@ def render(plan_json, audio, style, out, handle=None, start=None, end=None, crf=
                 # entry: 1 frame, slightly larger, motion-blurred and faded
                 m = zoom(m, 1.015, W / 2, H / 2).resize((W // 4, H), Image.BILINEAR) \
                     .filter(ImageFilter.BoxBlur(5)).resize((W, H), Image.BILINEAR).point(lambda v: int(v * 0.8))
+            elif "mblur" in fx and f_in < 2 and not s.get("cont"):
+                m = motion_blur(m, [18, 8][int(max(0, f_in))])  # text lands with a short motion blur
             elif is_syl:
                 # continuous ease-out push-in on every screen (+11 % small text, +5 % big words)
                 amp = 0.04 if s["kind"] == "big" else 0.09
@@ -1112,6 +1151,11 @@ def render(plan_json, audio, style, out, handle=None, start=None, end=None, crf=
                 frame.paste(Image.new("RGB", (W, H), (150, 130, 100)), (0, 0), st.star_on_navy)
             else:
                 frame.paste(Image.new("RGB", (W, H), (4, 7, 43)), (0, 0), st.star_on_gold)
+        if flash_times:                                         # black flash, 15 % then 7.5 %, on the beat
+            d_fl = min((t - ft for ft in flash_times if 0 <= t - ft < 2 / FPS), default=None)
+            if d_fl is not None:
+                frame = Image.blend(frame, Image.new("RGB", (W, H), (0, 0, 0)),
+                                    FLASH_LEVEL if d_fl < 1 / FPS else FLASH_LEVEL / 2)
         if st.handle and show_sig:
             st.draw_handle(frame, cur, col)
         # fades: syilvne opens from black (13 frames); ilyveex closes to black (13 frames)
@@ -1133,12 +1177,12 @@ def zlib_hash(s):
     return zlib.crc32(s.encode())
 
 
-def run_styles(styles, plan_json, audio, outdir, name, handle, start, end, crf):
+def run_styles(styles, plan_json, audio, outdir, name, handle, start, end, crf, fx=None):
     from multiprocessing import Process
     procs = []
     for s in styles:
         p = Process(target=render, args=(plan_json, audio, s, os.path.join(outdir, f"{name}_{s}.mp4"),
-                                         handle, start, end, crf))
+                                         handle, start, end, crf, "slow", fx))
         p.start(); procs.append(p)
     for p in procs:
         p.join()
@@ -1160,6 +1204,7 @@ def main():
     b.add_argument("--snap", action="store_true", help="snap onsets to vocal-band onsets")
     b.add_argument("--offset", type=float, default=0.22, help="seconds added to Whisper word starts")
     c = sub.add_parser("render"); c.add_argument("plan"); c.add_argument("audio")
+    c.add_argument("--fx", default="", help="rowxzy extras, comma separated: " + ", ".join(FX))
     c.add_argument("--style", choices=list(STYLES) + ["all"], default="all"); c.add_argument("-o", "--outdir", default=".")
     c.add_argument("--handle"); c.add_argument("--start", type=float); c.add_argument("--end", type=float)
     c.add_argument("--crf", type=int, default=14)
@@ -1190,7 +1235,8 @@ def main():
         name = os.path.basename(args.plan).replace(".plan.json", "")
         os.makedirs(args.outdir, exist_ok=True)
         run_styles(list(STYLES) if args.style == "all" else [args.style], args.plan, args.audio,
-                   args.outdir, name, args.handle, args.start, args.end, args.crf)
+                   args.outdir, name, args.handle, args.start, args.end, args.crf,
+                   [x for x in args.fx.split(",") if x])
     elif args.cmd == "all":
         os.makedirs(args.outdir, exist_ok=True)
         name = os.path.splitext(os.path.basename(args.audio))[0]

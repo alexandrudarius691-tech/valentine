@@ -57,6 +57,7 @@ def main():
     ap.add_argument("--language", help="force the Whisper language, e.g. en / es")
     ap.add_argument("--no-identify", action="store_true", help="skip Shazam / LRCLIB")
     ap.add_argument("--handle", help='signature override ("" = none); default per style')
+    ap.add_argument("--fx", default="", help="rowxzy extras: beatflip,flash,mblur")
     a = ap.parse_args()
 
     name = a.name or os.path.splitext(os.path.basename(a.input))[0]
@@ -113,7 +114,8 @@ def main():
     todo = [s for s in styles if not os.path.exists(os.path.join(d, f"{name}_{s}.mp4"))]
     if todo:
         step(f"rendering: {', '.join(todo)}")
-        lyricvid.run_styles(todo, plan_json, audio, d, name, a.handle, None, None, 14)
+        lyricvid.run_styles(todo, plan_json, audio, d, name, a.handle, None, None, 14,
+                            [x for x in a.fx.split(",") if x])
     for s in styles:
         print(os.path.join(d, f"{name}_{s}.mp4"))
 
