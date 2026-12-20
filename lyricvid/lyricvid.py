@@ -34,6 +34,10 @@ STOP = {"the", "a", "an", "and", "to", "of", "in", "on", "it", "it's", "is", "i"
         "do", "just", "like", "'cause", "cause", "when", "what", "oh", "uh", "yeah", "ayy"}
 
 
+# Cyrillic letters that look Latin (lyrics sites sometimes mix them in); the fonts have no Cyrillic glyphs
+HOMOGLYPHS = str.maketrans("аеорсухіјѕАВЕКМНОРСТХІЈЅ", "aeopcyxijsABEKMHOPCTXIJS")
+
+
 def censor(word):
     out = word
     for pat, rep in CENSOR:
@@ -379,6 +383,7 @@ def plan(words_json, audio, out, snap=False, offset=0.22, align=True, align_offs
     for i, w in enumerate(words):
         nxt = words[i + 1]["s"] if i + 1 < len(words) else w["e"] + 0.5
         w["hold"] = round(max(0.05, min(nxt, w["e"] + 0.6) - w["s"]), 3)
+        w["w"] = w["w"].translate(HOMOGLYPHS) if re.search("[a-zA-Z]", w["w"]) else w["w"]   # Cyrillic look-alikes
         w["w"] = censor(re.sub(r"[()\[\]{}\"“”„«»]", "", w["w"])).strip() or w["w"]   # brackets / quotes not shown
 
     # Big lines: the reference edits alternate a built-up small line with a short punchy line shown
