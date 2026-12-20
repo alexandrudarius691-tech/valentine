@@ -440,11 +440,8 @@ def plan(words_json, audio, out, snap=False, offset=0.22, align=True, align_offs
         for sc, i, t_beat, d in scores:
             w = words[i]
             w["big"] = i in chosen
-            if w["big"]:                                        # land exactly on the beat / drop
-                lo = words[i - 1]["s"] + 2 / FPS if i else 0
-                hi = words[i + 1]["s"] - 2 / FPS if i + 1 < len(words) else 1e9
-                w["s"] = round(min(max(t_beat, lo), hi), 3)
-                w["beat"] = True
+            if w["big"]:                                        # chosen because it is on the beat/drop,
+                w["beat"] = True                                # but it stays exactly on its vocal
                 on_beat += 1
         for i, w in enumerate(words):                           # holds after snapping
             nxt = words[i + 1]["s"] if i + 1 < len(words) else w["e"] + 0.5
@@ -461,7 +458,7 @@ def plan(words_json, audio, out, snap=False, offset=0.22, align=True, align_offs
             w["flips"].append(round(pt, 3))
     json.dump({"words": words, "rhythm": rhythm_info}, open(out, "w"), indent=1, ensure_ascii=False)
     print(f"wrote {out}: {len(words)} words in {len(lines)} lines, {sum(w['big'] for w in words)} big "
-          f"({rhythm_info['big_on_beat']} snapped to strong beats/drops), tempo {rhythm_info['tempo']} bpm, "
+          f"({rhythm_info['big_on_beat']} on strong beats/drops, kept on the vocal), tempo {rhythm_info['tempo']} bpm, "
           f"{len(rhythm_info['drops'])} drops, {sum(len(w['flips']) for w in words)} extra cuts")
 
 
