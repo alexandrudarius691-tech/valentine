@@ -701,7 +701,8 @@ class Rowxzy(Style):
     big_font = next((f for f in sorted(os.listdir(FONTS)) if "coolvetica" in f.lower()
                      and f.lower().endswith((".ttf", ".otf"))), "Inter_Tight_700.ttf")
     small_track = 0.0
-    big_track = property(lambda self: 0.0 if "coolvetica" in self.big_font.lower() else -0.045)
+    big_track = property(lambda self: 0.0 if ("coolvetica" in self.big_font.lower()
+                                              or self.big_font == self.small_font) else -0.045)
     max_width, max_lines = 840, 2
     big_upper = False
     big_max_w = 1640
@@ -805,7 +806,8 @@ class Rowxzy(Style):
         f = font(self.small_font, self.small_size)
         lines = self.layout(step["ref"]) or [step["ref"]]
         right = (W + max(self.line_width(l, f) for l in lines)) / 2
-        base = H / 2 - (len(lines) - 1) * self.small_pitch / 2 + self.small_base + (len(lines) - 1) * self.small_pitch
+        pitch = self.small_pitch * (1.75 if any(ACC in l for l in lines) else 1)   # same spacing as small_mask
+        base = H / 2 - (len(lines) - 1) * pitch / 2 + self.small_base + (len(lines) - 1) * pitch
         hf = font(self.small_font, self.handle_size)
         m = Image.new("L", (W, H), 0)
         ImageDraw.Draw(m).text((right, base + 62), self.handle, font=hf, fill=235, anchor="rs")
@@ -1074,7 +1076,8 @@ FLASH_LEVEL = 0.15     # black flash strength (user: 15 %)
 FX = {"beatflip": "background also flips on strong beats between words",
       "flash": "black flash (15 %, 2 frames) on every beat and drop, across the whole video",
       "mblur": "short horizontal motion blur when a new screen lands",
-      "mix": "accent words stay in the Arial Narrow line, set inline in Coolvetica at 2x"}
+      "mix": "accent words stay in the Arial Narrow line, set inline in Coolvetica at 2x",
+      "narrow": "Arial Narrow only: big / accent words in Arial Narrow too (no Coolvetica)"}
 
 
 class FootageClips:
@@ -1122,6 +1125,9 @@ def render(plan_json, audio, style, out, handle=None, start=None, end=None, crf=
     t0 = start or 0.0
     t1 = min(end or dur, dur)
     fx = set(fx or []) if isinstance(st, Rowxzy) else set()      # extra effects: rowxzy only
+    if "narrow" in fx:                                            # user's choice: Arial Narrow for every word
+        st.big_font = st.small_font
+        st.setup()
     if "mix" in fx:
         st.mix = True
         k = 1.35                                                  # mixed lines carry the screen: bigger body
